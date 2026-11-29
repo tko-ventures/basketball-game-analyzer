@@ -167,6 +167,7 @@ Scored by `bga eval-positions` on the gold shots, dev unless `--held-out`. **kf 
 | 2026-11-23 | c3a3a8f | `baseline`@70498c00 | bbox_bottom | roboflow_keypoints | held-out (3) | 0.368 (36) | 0.750 | 0.981 | 1.000 | 4.21 | 0.001 | – | 0 | 0.0 | M8 held-out before row, scored once with Tomasz's approval (2026-11-23): positions/bbox_bottom on NBA court and unlinked ByteTrack |
 | 2026-11-23 | c3a3a8f | `positions-plk-bbox`@ceaf95b3 | bbox_bottom | rfdetr_keypoint | held-out (3) | 0.298 (34) | 2.306 | 0.981 | 1.000 | 4.31 | 0.002 | – | 0 | 0.0 | M8 held-out, scored once with Tomasz's approval (2026-11-23): positions/bbox_bottom on linked tracks + PLK court smooth4 |
 | 2026-11-29 | ba0037c | `positions-plk-bbox`@ceaf95b3 | bbox_bottom | rfdetr_keypoint | dev (9) | 0.358 (111) | 1.062 | 0.994 | 1.000 | 5.03 | 0.010 | – | 0 | 0.0 | fix: homography sign + layer invariants |
+| 2026-11-29 | 0f71698 | `positions-plk-bbox`@ceaf95b3 | bbox_bottom | rfdetr_keypoint | held-out (3) | 0.298 (34) | 2.306 | 0.981 | 1.000 | 4.38 | 0.001 | – | 0 | 0.0 | #88 held-out, scored once with Tomasz's approval (2026-11-29): homography sign fix, positions recomputed at 0f71698 on the cached court/track/link as on dev; against the c3a3a8f held-out row; no parameter changed or picked |
 
 ## Ball, possession, and shots
 
