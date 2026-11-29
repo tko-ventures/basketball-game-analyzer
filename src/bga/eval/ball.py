@@ -29,6 +29,9 @@ import statistics
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
 from bga import pipeline
 from bga.ball.base import bbox_iou
 from bga.config import RunConfig
@@ -256,13 +259,17 @@ def _match_shots(
     pred_shots: list[dict[str, Any]],
     rim_tol_frames: int,
 ) -> list[tuple[int, int]]:
-    """Greedy closest-frame 1-to-1 matching between gold and predicted shots in one sequence.
+    """Minimum-distance maximum-cardinality 1-to-1 matching between gold and predicted shots in one sequence.
 
     Matches predicted ``rim_frame`` against gold ``rim_frame``; when a backend emits ``rim_frame: None``
     (e.g. a timeout-based miss), falls back to matching ``start_frame`` against gold ``release_frame``.
 
     """
-    pairs: list[tuple[int, int, int]] = []
+    if not gt_shots or not pred_shots:
+        return []
+    n_g, n_p = len(gt_shots), len(pred_shots)
+    big = float(max(1, rim_tol_frames) * (min(n_g, n_p) + 1) + 1.0)
+    cost = np.full((n_g, n_p), big, dtype=np.float64)
     for gi, gs in enumerate(gt_shots):
         g_rim = int(gs["rim_frame"])
         g_rel = int(gs["release_frame"]) if gs.get("release_frame") is not None else g_rim
@@ -271,20 +278,16 @@ def _match_shots(
             if p_rim is not None:
                 dist = abs(int(p_rim) - g_rim)
             else:
-                p_start = ps.get("start_frame", ps.get("end_frame", 0))
+                p_start = (
+                    ps["start_frame"]
+                    if ps.get("start_frame") is not None
+                    else (ps["end_frame"] if ps.get("end_frame") is not None else 0)
+                )
                 dist = abs(int(p_start) - g_rel)
             if dist <= rim_tol_frames:
-                pairs.append((dist, gi, pi))
-    pairs.sort()
-    matched: list[tuple[int, int]] = []
-    used_g: set[int] = set()
-    used_p: set[int] = set()
-    for _, gi, pi in pairs:
-        if gi not in used_g and pi not in used_p:
-            matched.append((gi, pi))
-            used_g.add(gi)
-            used_p.add(pi)
-    return matched
+                cost[gi, pi] = float(dist)
+    row_ind, col_ind = linear_sum_assignment(cost)
+    return [(int(gi), int(pi)) for gi, pi in zip(row_ind, col_ind, strict=True) if cost[gi, pi] <= rim_tol_frames]
 
 
 def _nearest_track_frame(
@@ -298,6 +301,12 @@ def _nearest_track_frame(
         return target_f
     best_f: int | None = None
     best_dist = max_tol + 1
+    if 2 * max_tol + 1 <= len(tracks):
+        for delta in range(1, max_tol + 1):
+            for f in (target_f - delta, target_f + delta):
+                if _box_for_tid(tracks.get(str(f), []), tid) is not None:
+                    return f
+        return None
     for fstr, rows in tracks.items():
         dist = abs(int(fstr) - target_f)
         if dist < best_dist and _box_for_tid(rows, tid) is not None:
@@ -315,7 +324,7 @@ def _shooter_matches_box(
     gt_box = gs.get("shooter_xyxy")
     if pred_tid is None or gt_box is None or not tracks:
         return False
-    rf = int(gs.get("release_frame", gs["rim_frame"]))
+    rf = int(gs["release_frame"] if gs.get("release_frame") is not None else gs["rim_frame"])
     near_f = _nearest_track_frame(tracks, int(pred_tid), rf, SHOOTER_BOX_TOL_FRAMES)
     if near_f is None:
         return False
@@ -347,15 +356,18 @@ def _shooter_matches(
     pred_tid = ps.get("shooter_track_id")
     if pred_tid is None or not gt_by_f:
         return False
-    sf = int(ps.get("start_frame", gs["rim_frame"]))
-    boxed = [
-        f
-        for f, rows in gt_by_f.items()
-        if abs(f - sf) <= SHOOTER_GT_GAP_FRAMES and any(int(g[0]) == int(gt_tid) for g in rows)
-    ]
-    if not boxed:
+    sf = int(ps["start_frame"] if ps.get("start_frame") is not None else gs["rim_frame"])
+    near_f: int | None = None
+    for delta in range(SHOOTER_GT_GAP_FRAMES + 1):
+        candidates = (sf,) if delta == 0 else (sf - delta, sf + delta)
+        for cand in candidates:
+            if any(int(g[0]) == int(gt_tid) for g in gt_by_f.get(cand, ())):
+                near_f = cand
+                break
+        if near_f is not None:
+            break
+    if near_f is None:
         return False
-    near_f = min(boxed, key=lambda f: abs(f - sf))
     track_f = _nearest_track_frame(tracks, int(pred_tid), near_f, SHOOTER_BOX_TOL_FRAMES)
     pbox = _box_for_tid(tracks.get(str(track_f), []), int(pred_tid)) if track_f is not None else None
     if pbox is None:
@@ -575,8 +587,12 @@ def _count_matches(
     """
     tp = fp = fn = out_ok = 0
     seqs = [s for s in ball_by_seq if s in sequences]
+    by_seq: dict[str, list[dict[str, Any]]] = {}
+    for e in gold_events:
+        if free_throws in (None, is_free_throw(e)):
+            by_seq.setdefault(e["sequence"], []).append(e)
     for sname in seqs:
-        gt_list = [e for e in gold_events if e["sequence"] == sname and free_throws in (None, is_free_throw(e))]
+        gt_list = by_seq.get(sname, [])
         pred_list = [p for p in ball_by_seq[sname].get("shots", []) if free_throws in (None, is_free_throw(p))]
         fps = (fps_by_seq or {}).get(sname)
         matches = _match_shots(gt_list, pred_list, round(DEFAULT_RIM_TOL_S * fps) if fps else DEFAULT_RIM_TOL_FRAMES)

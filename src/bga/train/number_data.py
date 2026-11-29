@@ -27,7 +27,7 @@ from bga.numbers.base import NUMBER_CLASSES, UNREADABLE, number_crop
 from bga.stage import FrameReader
 from bga.train.appearance_data import split_of
 from bga.train.config import ROOT, ManifestSource, TrainConfig, file_sha256
-from bga.train.leakage import assert_no_gold
+from bga.train.leakage import assert_no_gold, manifest_clips
 
 #: Splits written, with the class folders under each.
 SPLITS = ("train", "valid")
@@ -82,7 +82,7 @@ def labelled_crops(src: ManifestSource, illegible_as_unreadable: bool) -> list[t
     if file_sha256(path) != src.sha256:
         raise ValueError(f"{src.path}: sha256 differs from the config; rebuild the config or the manifest")
     m = json.loads(path.read_text())
-    assert_no_gold({t["clip"] for t in m["tracklets"]} | {s["clip"] for s in m.get("strays", {}).values()})
+    assert_no_gold(manifest_clips(m))
     out = []
     for t in m["tracklets"]:
         cls = class_of(t.get("label"), illegible_as_unreadable)

@@ -46,8 +46,9 @@ def iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     ix = np.clip(np.minimum(a[:, None, 2], b[None, :, 2]) - np.maximum(a[:, None, 0], b[None, :, 0]), 0, None)
     iy = np.clip(np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1]), 0, None)
     inter = ix * iy
-    area = lambda x: (x[:, 2] - x[:, 0]) * (x[:, 3] - x[:, 1])
-    return inter / (area(a)[:, None] + area(b)[None, :] - inter + 1e-9)
+    aw = np.clip(a[:, 2] - a[:, 0], 0, None) * np.clip(a[:, 3] - a[:, 1], 0, None)
+    bw = np.clip(b[:, 2] - b[:, 0], 0, None) * np.clip(b[:, 3] - b[:, 1], 0, None)
+    return inter / (aw[:, None] + bw[None, :] - inter + 1e-9)
 
 
 def to_trackeval(gt: Seq[list[Box]], pred: Seq[list[Box]]) -> dict:
@@ -107,10 +108,11 @@ def evaluate(sequences: dict[str, tuple[list[list[Box]], list[list[Box]]]]) -> d
         (1.0, 1.0, 1.0, 0)
 
     """
+    te_seqs = {name: to_trackeval(gt, pred) for name, (gt, pred) in sequences.items()}
     per_metric = {}
     for metric_cls in METRICS:
         m = metric_cls({"PRINT_CONFIG": False}) if metric_cls is not HOTA else metric_cls()
-        res = {name: m.eval_sequence(to_trackeval(gt, pred)) for name, (gt, pred) in sequences.items()}
+        res = {name: m.eval_sequence(data) for name, data in te_seqs.items()}
         per_metric[metric_cls.__name__] = m.combine_sequences(res)
     h, c, i = per_metric["HOTA"], per_metric["CLEAR"], per_metric["Identity"]
     return {

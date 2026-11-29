@@ -9,6 +9,7 @@ param of the ``shots/video`` backend (:mod:`bga.ingest.video`).
 from __future__ import annotations
 
 import hashlib
+import math
 import shutil
 import subprocess
 import tempfile
@@ -115,12 +116,15 @@ def transitions_to_shots(transition: np.ndarray, min_len: int = 1) -> list[dict]
 
     """
     n = len(transition)
+    if n == 0:
+        return []
+    candidates = np.flatnonzero(transition[:-1] & ~transition[1:]) + 1
     cuts = [0]
-    for i in range(1, n):
-        if transition[i - 1] and not transition[i] and i - cuts[-1] >= min_len:
-            cuts.append(i)
+    for pos in candidates.tolist():
+        if pos - cuts[-1] >= min_len:
+            cuts.append(pos)
     ends = [c - 1 for c in cuts[1:]] + [n - 1]
-    return [{"start": s, "end": e} for s, e in zip(cuts, ends, strict=True)] if n else []
+    return [{"start": s, "end": e} for s, e in zip(cuts, ends, strict=True)]
 
 
 def windows(frames: Iterator[np.ndarray]) -> Iterator[tuple[np.ndarray, int]]:
@@ -325,22 +329,26 @@ class TransNetV2Cuts(CutsBackend):
             dtype('float32')
 
         """
+        batch_size = max(1, int(self.p["batch"]))
         out: list[np.ndarray] = []
         batch: list[np.ndarray] = []
         keep: list[int] = []
+        scored = 0
 
         def flush() -> None:
+            nonlocal scored
             for probs, n in zip(self._score(batch), keep, strict=True):
                 out.append(probs[:n])
+                scored += n
             batch.clear()
             keep.clear()
             if progress:
-                progress(float(sum(len(o) for o in out)))
+                progress(float(scored))
 
         for window, n in windows(ffmpeg_frames(video)):
             batch.append(window)
             keep.append(n)
-            if len(batch) == self.p["batch"]:
+            if len(batch) >= batch_size:
                 flush()
         if batch:
             flush()
@@ -365,8 +373,9 @@ class TransNetV2Cuts(CutsBackend):
         import cv2
 
         cap = cv2.VideoCapture(str(video))
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+        raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         cap.release()
+        fps = raw_fps if math.isfinite(raw_fps) and raw_fps > 0 else 25.0
         self.load()
         try:
             probs = self.predict(video, progress)

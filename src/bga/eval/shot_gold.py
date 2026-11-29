@@ -334,9 +334,12 @@ def clean_box(box: object) -> list[float]:
     if not isinstance(box, (list, tuple)) or len(box) != 4:
         raise ValueError(f"a box is four numbers, got {box!r}")
     x1, y1, x2, y2 = (float(v) for v in box)
-    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)) or x2 <= x1 or y2 <= y1:
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
         raise ValueError(f"not a box with a positive size: {box!r}")
-    return [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]
+    rounded = [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]
+    if rounded[2] <= rounded[0] or rounded[3] <= rounded[1]:
+        raise ValueError(f"not a box with a positive size: {box!r}")
+    return rounded
 
 
 def clean_person(person: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -400,13 +403,14 @@ def clean_event(event: dict[str, Any], shot: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"{shot['sequence']}: release frame {release} is after rim frame {rim}")
     if event.get("outcome") not in OUTCOMES:
         raise ValueError(f"outcome must be one of {OUTCOMES}, got {event.get('outcome')!r}")
-    if event.get("points") not in POINTS:
-        raise ValueError(f"points must be one of {POINTS}, got {event.get('points')!r}")
+    pts = event.get("points")
+    if isinstance(pts, bool) or pts not in POINTS:
+        raise ValueError(f"points must be one of {POINTS}, got {pts!r}")
     return {
         "release_frame": release,
         "rim_frame": rim,
         "outcome": event["outcome"],
-        "points": int(event["points"]),
+        "points": int(pts),
         "shooter": clean_person(event.get("shooter")),
         "note": str(event.get("note") or ""),
     }
@@ -439,7 +443,8 @@ def set_frame_label(queue: dict[str, Any], body: dict[str, Any], status: Status 
         raise ValueError(f"{shot['sequence']} has no labelled frame {body['frame']}")
     rec["ball"] = None if body.get("ball") is None else clean_box(body["ball"])
     rec["holder"] = clean_person(body.get("holder"))
-    rec["note"] = str(body.get("note") or rec.get("note") or "")
+    if "note" in body:
+        rec["note"] = str(body["note"] or "")
     rec["status"] = status.value
     if status is not Status.DONE:
         rec["origin"] = status.value
@@ -588,13 +593,16 @@ def export_shot_gold(queue_path: Path = QUEUE_PATH, out_path: Path = EXPORT_PATH
                     "note": str(ev.get("note") or ""),
                 })
 
+    verified_set = set(verified)
     doc: dict[str, Any] = {
         "version": "v1",
         "definition": queue.get("definition", DEFINITION),
         "stride": int(queue.get("stride", STRIDE)),
         "verified_sequences": sorted(verified),
         "free_throw_sequences": sorted(
-            s["sequence"] for s in queue["shots"] if s.get("free_throws") == FT_LABELLED and s["sequence"] in verified
+            s["sequence"]
+            for s in queue["shots"]
+            if s.get("free_throws") == FT_LABELLED and s["sequence"] in verified_set
         ),
         "shots": shots,
         "frames": frames,

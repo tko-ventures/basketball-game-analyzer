@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO
@@ -54,10 +55,15 @@ def write_atomic(path: Path, data: str | bytes | Callable[[BinaryIO], object]) -
         (['a.json', 'b.bin'], b'xy')
 
     """
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("wb") as fh:
-        if callable(data):
-            data(fh)
-        else:
-            fh.write(data.encode() if isinstance(data, str) else data)
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            if callable(data):
+                data(fh)
+            else:
+                fh.write(data.encode() if isinstance(data, str) else data)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise

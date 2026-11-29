@@ -4,13 +4,36 @@ from __future__ import annotations
 
 import json
 import urllib.error
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from scripts.check_pr_oversight import analyze_diff, fetch_pr_reviews, format_brief, has_approver_approval, main
+from scripts.check_pr_oversight import (
+    SUPPRESSION_SELF_EXEMPT_FILES,
+    analyze_diff,
+    fetch_pr_reviews,
+    format_brief,
+    has_approver_approval,
+    main,
+    parse_added_suppressions,
+    parse_name_status,
+)
 from scripts.run_gitleaks import _install_binary
-from scripts.security_digest import _fetch_alert_feed, collect_gitleaks_allowlists
+from scripts.security_digest import _classify_noqa_kind, _fetch_alert_feed, collect_gitleaks_allowlists
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _codeowners_sample_paths() -> list[str]:
+    samples: list[str] = []
+    for raw in (ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        pattern = line.split()[0].lstrip("/")
+        samples.append(f"{pattern}sample.txt" if pattern.endswith("/") else pattern)
+    return samples
 
 
 class _DummyResp:
@@ -387,3 +410,68 @@ class TestRunGitleaks:
         monkeypatch.setattr("scripts.run_gitleaks.urllib.request.urlopen", lambda *_a, **_kw: _DummyResp())
         with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
             _install_binary(tmp_path / "gitleaks")
+
+
+class TestOversightHardening:
+    @pytest.mark.parametrize("path", [pytest.param(p, id=p) for p in _codeowners_sample_paths()])
+    def test_every_codeowners_path_requires_oversight(self, path: str):
+        report = analyze_diff(f"M\t{path}\n", "")
+        assert report.needs_oversight
+        assert path in report.protected_files or path in report.dependency_files
+
+    @pytest.mark.parametrize("exempt", sorted(SUPPRESSION_SELF_EXEMPT_FILES))
+    def test_self_exempt_files_are_protected_in_codeowners(self, exempt: str):
+        assert exempt in _codeowners_sample_paths()
+        assert analyze_diff(f"M\t{exempt}\n", "").needs_oversight
+
+    def test_hunk_added_triple_plus_cannot_spoof_file_header(self):
+        patch = (
+            "diff --git a/src/bga/foo.py b/src/bga/foo.py\n"
+            "+++ b/src/bga/foo.py\n"
+            "@@ -1,0 +1,4 @@\n"
+            '+"""\n'
+            "+++ /dev/null\n"
+            '+"""\n'
+            "+eval(x)  # noqa: S307\n"
+        )
+        findings = parse_added_suppressions(patch)
+        assert len(findings) == 1
+        assert findings[0].path == "src/bga/foo.py"
+        assert findings[0].line == 4
+        assert not findings[0].has_reason
+
+    @pytest.mark.parametrize(
+        ("rel_path", "line_text", "expected_kind", "expected_unreasoned"),
+        [
+            pytest.param("src/bga/foo.py", 'eval("# noqa: E501")  # noqa: S307', "noqa-security", True, id="decoy"),
+            pytest.param("src/bga/foo.py", "# ruff: disable[S307]", "ruff-disable", True, id="ruff-disable"),
+            pytest.param("src/bga/foo.py", "# ruff: disable[S307]  # trusted", "ruff-disable", False, id="ruff-ok"),
+            pytest.param("src/bga/foo.pyi", "eval(x)  # noqa: S307", "noqa-security", True, id="pyi-stub"),
+            pytest.param("tools/app.js", "eval(x) // nosemgrep: rule", "nosemgrep", False, id="js-nosemgrep"),
+            pytest.param("tools/p.html", "<script>eval(x)</script> <!-- nosemgrep -->", "nosemgrep", False, id="html"),
+        ],
+    )
+    def test_detects_decoy_ruff_disable_pyi_and_js_html_suppressions(
+        self, rel_path: str, line_text: str, expected_kind: str, expected_unreasoned: bool
+    ):
+        patch = f"diff --git a/{rel_path} b/{rel_path}\n+++ b/{rel_path}\n@@ -1,0 +1,1 @@\n+{line_text}\n"
+        report = analyze_diff(f"M\t{rel_path}\n", patch)
+        assert len(report.suppressions) == 1
+        assert report.suppressions[0].kind == expected_kind
+        assert bool(report.unreasoned_noqa) is expected_unreasoned
+
+    def test_decodes_quoted_non_ascii_git_paths(self):
+        patch = (
+            'diff --git "a/src/bga/\\305\\202.py" "b/src/bga/\\305\\202.py"\n'
+            '+++ "b/src/bga/\\305\\202.py"\n'
+            "@@ -1,0 +1,1 @@\n"
+            "+eval(x)  # noqa: S307\n"
+        )
+        assert parse_name_status('M\t"src/bga/\\305\\202.py"\n') == ["src/bga/ł.py"]
+        findings = parse_added_suppressions(patch)
+        assert len(findings) == 1
+        assert findings[0].path == "src/bga/ł.py"
+
+    def test_security_digest_catches_ruff_disable_and_decoy(self):
+        assert _classify_noqa_kind("# ruff: disable[S307]") == "ruff-disable"
+        assert _classify_noqa_kind('eval("# noqa: E501")  # noqa: S307') == "noqa-security"

@@ -30,7 +30,7 @@ import numpy as np
 from bga import registry
 from bga.codehash import source_hash
 from bga.config import LAYERS, RunConfig
-from bga.paths import write_atomic
+from bga.paths import ROOT, write_atomic
 from bga.stage import Backend, FrameReader, Sequence
 
 log = logging.getLogger("bga")
@@ -48,7 +48,13 @@ def git_commit() -> str:
 
     """
     try:
-        return subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()  # noqa: S607  # git from PATH on purpose
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],  # noqa: S607  # git from PATH
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
     except OSError:
         return ""
 
@@ -136,19 +142,25 @@ def stale_sequences(cfg: RunConfig, runs: Path, seqs: list[Sequence], layer: str
         ['clip_s2']
 
     """
+    run_dirs: dict[str, Path] = {}
     metas: dict[str, dict] = {}
     stale = []
     for seq in seqs:
-        if not output_path(cfg, runs, seq, layer).exists():
+        rdir = run_dirs.get(seq.clip)
+        if rdir is None:
+            rdir = cfg.run_dir(runs, seq.clip, layer)
+            run_dirs[seq.clip] = rdir
+        if not (rdir / f"{seq.name}.json").exists():
             continue
         if seq.clip not in metas:
-            metas[seq.clip] = _read_meta(cfg.run_dir(runs, seq.clip, layer) / "meta.json")
+            metas[seq.clip] = _read_meta(rdir / "meta.json")
         meta = metas[seq.clip]
-        record = (meta.get("sequences") or {}).get(seq.name)
+        records = meta.get("sequences")
+        record = records.get(seq.name) if isinstance(records, dict) else None
         if record is None:
             if not meta or "code" in meta:  # written by a run that stopped before recording it
                 stale.append(seq)
-        elif record.get("code") is not None and record["code"] != code:
+        elif isinstance(record, dict) and record.get("code") is not None and record["code"] != code:
             stale.append(seq)
     return stale
 
@@ -170,7 +182,10 @@ def sequences(cfg: RunConfig, only: list[str] | None = None) -> list[Sequence]:
 
     """
     seqs = make_backend(cfg, "shots").sequences()
-    return [s for s in seqs if not only or s.name in only]
+    if not only:
+        return seqs
+    only_set = set(only)
+    return [s for s in seqs if s.name in only_set]
 
 
 def output_path(cfg: RunConfig, runs: Path, seq: Sequence, layer: str) -> Path:
@@ -277,9 +292,16 @@ def _load_upstreams(cfg: RunConfig, runs: Path, seq: Sequence, layer: str) -> di
 
 
 def _run_local_sequences(
-    cfg: RunConfig, runs: Path, layer: str, backend: Backend, todo: list[Sequence], done: list[Sequence]
+    cfg: RunConfig,
+    runs: Path,
+    layer: str,
+    backend: Backend,
+    todo: list[Sequence],
+    done: list[Sequence],
+    outputs: dict[str, dict],
 ) -> None:
     """Run a sequence-scoped backend on every sequence in ``todo``, write its output and append it to ``done``."""
+    run_dirs: dict[str, Path] = {}
     for seq in todo:
         ups = _load_upstreams(cfg, runs, seq, layer)
         read = FrameReader(seq.video)
@@ -289,7 +311,9 @@ def _run_local_sequences(
             out.setdefault("wall_s", round(time.perf_counter() - t, 2))
         finally:
             read.close()
-        write_output(output_path(cfg, runs, seq, layer), out)
+        rdir = run_dirs.setdefault(seq.clip, cfg.run_dir(runs, seq.clip, layer))
+        write_output(rdir / f"{seq.name}.json", out)
+        outputs[seq.name] = out
         done.append(seq)
         log.info("  %s: %.1f s", seq.name, out["wall_s"])
 
@@ -301,11 +325,14 @@ def _run_local_clips(
     backend: Backend,
     seqs: list[Sequence],
     todo: list[Sequence],
+    keys: dict[str, str],
     done: list[Sequence],
+    outputs: dict[str, dict],
 ) -> None:
     """Run a clip-scoped backend once per clip with a sequence in ``todo``; write and record every shot of it.
 
-    Each shot written is appended to ``done``.
+    Checks upstream freshness for every shot loaded in each clip (not only ``todo``) so stale sibling inputs cannot
+    be laundered under the current code key.
 
     """
     clips = {s.clip for s in todo}
@@ -314,14 +341,17 @@ def _run_local_clips(
         if seq.clip in clips:
             by_clip.setdefault(seq.clip, []).append(seq)
     for clip, clip_seqs in by_clip.items():
+        check_upstreams(cfg, runs, clip_seqs, layer, keys)
         clip_ups = {s.name: _load_upstreams(cfg, runs, s, layer) for s in clip_seqs}
         t = time.perf_counter()
         outs = backend.run_clip(clip_seqs, clip_ups)
         wall = round(time.perf_counter() - t, 2)
+        rdir = cfg.run_dir(runs, clip, layer)
         for seq in clip_seqs:
             out = outs[seq.name]
             out.setdefault("wall_s", wall)
-            write_output(output_path(cfg, runs, seq, layer), out)
+            write_output(rdir / f"{seq.name}.json", out)
+            outputs[seq.name] = out
             done.append(seq)
         log.info("  %s (%d shots): %.1f s", clip, len(clip_seqs), wall)
 
@@ -360,11 +390,15 @@ def _todo(
     cfg: RunConfig, runs: Path, seqs: list[Sequence], layer: str, keys: dict[str, str], force: list[str] | None
 ) -> list[Sequence]:
     """The sequences a layer must run on: forced, missing, or made by other code (see :func:`check_upstreams`)."""
-    todo = [s for s in seqs if (force and layer in force) or not output_path(cfg, runs, s, layer).exists()]
-    stale = stale_sequences(cfg, runs, [s for s in seqs if s not in todo], layer, keys[layer])
+    force_set = set(force) if force else set()
+    clip_dirs = {clip: cfg.run_dir(runs, clip, layer) for clip in {s.clip for s in seqs}}
+    todo = [s for s in seqs if layer in force_set or not (clip_dirs[s.clip] / f"{s.name}.json").exists()]
+    todo_names = {s.name for s in todo}
+    stale = stale_sequences(cfg, runs, [s for s in seqs if s.name not in todo_names], layer, keys[layer])
     if stale:
         log.warning("%s: %d cached outputs were made by other code; recomputing", layer, len(stale))
-        todo = [s for s in seqs if s in todo or s in stale]
+        todo_names |= {s.name for s in stale}
+        todo = [s for s in seqs if s.name in todo_names]
     check_upstreams(cfg, runs, todo, layer, keys)
     return todo
 
@@ -422,20 +456,23 @@ def run(
         log.info("%s/%s on %d sequences%s", layer, cfg.layers[layer].backend, len(todo), " (modal)" if here else "")
         t0 = time.perf_counter()
         if here:
+            if getattr(backend, "scope", "sequence") == "clip":
+                raise ValueError(f"{layer}/{cfg.layers[layer].backend}: clip-scoped backends do not support remote")
             gpu = getattr(backend, "gpu", None) if backend.requires == "cuda" else remote_gpu
             _run_remote(cfg, runs, layer, todo, gpu, keys[layer])
             continue
         done: list[Sequence] = []
+        outputs: dict[str, dict] = {}
         backend.load()
         try:
             if getattr(backend, "scope", "sequence") == "clip":
-                _run_local_clips(cfg, runs, layer, backend, seqs, todo, done)
+                _run_local_clips(cfg, runs, layer, backend, seqs, todo, keys, done, outputs)
             else:
-                _run_local_sequences(cfg, runs, layer, backend, todo, done)
+                _run_local_sequences(cfg, runs, layer, backend, todo, done, outputs)
         finally:
             backend.unload()
             if done:  # also when a sequence fails or the run is stopped, so finished outputs keep their code key
-                _write_meta(cfg, runs, layer, done, t0, keys[layer])
+                _write_meta(cfg, runs, layer, done, t0, keys[layer], outputs)
     return seqs
 
 
@@ -447,16 +484,20 @@ def _run_remote(cfg: RunConfig, runs: Path, layer: str, todo: list[Sequence], gp
     reads = [u for u in LAYERS[layer] if u in cfg.layers and u != "shots"]  # shots only selects sequences
     ups = [{u: load_output(cfg, runs, s, u, arrays=True) for u in reads} for s in todo]
     done: list[Sequence] = []
+    outputs: dict[str, dict] = {}
+    clip_dirs = {clip: cfg.run_dir(runs, clip, layer) for clip in {s.clip for s in todo}}
 
     def keep(i: int, out: dict) -> None:
-        write_output(output_path(cfg, runs, todo[i], layer), out)
-        done.append(todo[i])
+        seq = todo[i]
+        write_output(clip_dirs[seq.clip] / f"{seq.name}.json", out)
+        outputs[seq.name] = out
+        done.append(seq)
 
     try:
         run_layer(layer, cfg.layers[layer].model_dump(), todo, ups, gpu, on_result=keep)
     finally:
         if done:
-            _write_meta(cfg, runs, layer, done, t0, code)
+            _write_meta(cfg, runs, layer, done, t0, code, outputs)
 
 
 def sequence_record(out: dict, commit: str, config: str, written: str, code: str | None = None) -> dict:
@@ -523,12 +564,21 @@ def remote_summary(records: dict[str, dict]) -> dict | None:
 def _read_meta(path: Path) -> dict:
     """An existing ``meta.json``, or ``{}`` when it is absent or unreadable."""
     try:
-        return json.loads(path.read_text())
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def _write_meta(cfg: RunConfig, runs: Path, layer: str, todo: list[Sequence], t0: float, code: str) -> None:
+def _write_meta(
+    cfg: RunConfig,
+    runs: Path,
+    layer: str,
+    todo: list[Sequence],
+    t0: float,
+    code: str,
+    outputs: dict[str, dict] | None = None,
+) -> None:
     """Record a run in each clip's ``meta.json``: the run's own fields, and the records of the sequences it wrote.
 
     Records of sequences this run did not write are kept. The first time a directory written before code keys is
@@ -537,18 +587,20 @@ def _write_meta(cfg: RunConfig, runs: Path, layer: str, todo: list[Sequence], t0
 
     """
     commit, written = git_commit(), dt.datetime.now().isoformat(timespec="seconds")
-    for clip in {s.clip for s in todo}:
+    by_clip: dict[str, list[Sequence]] = {}
+    for seq in todo:
+        by_clip.setdefault(seq.clip, []).append(seq)
+    for clip, clip_todo in by_clip.items():
         path = cfg.run_dir(runs, clip, layer) / "meta.json"
         old = _read_meta(path)
-        records = dict(old.get("sequences") or {})
+        records = dict(old.get("sequences") or {}) if isinstance(old.get("sequences"), dict) else {}
         if old and "code" not in old:  # a directory written before code keys: its unrecorded outputs are legacy
             for out_path in path.parent.glob("*.json"):
                 if out_path.name != "meta.json":
                     records.setdefault(out_path.stem, {"legacy": True})
-        for s in todo:
-            if s.clip == clip:
-                out = load_output(cfg, runs, s, layer)
-                records[s.name] = sequence_record(out, commit, cfg.name, written, code)
+        for s in clip_todo:
+            out = outputs[s.name] if outputs is not None and s.name in outputs else load_output(cfg, runs, s, layer)
+            records[s.name] = sequence_record(out, commit, cfg.name, written, code)
         meta = {
             "layer": layer,
             "backend": cfg.layers[layer].backend,
