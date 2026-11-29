@@ -3,34 +3,11 @@
 <head>
 <meta charset="utf-8">
 <title>Who holds the ball? — holder gold v1</title>
+<link rel="stylesheet" href="/static/common.css">
 <style>
-  :root {
-    --bg: #161615; --panel: #20201f; --card: #262624; --line: #383835;
-    --text: #f1f0ec; --muted: #9c9b92; --ok: #4fd165; --warn: #f5a623;
-    --home: #e55353; --away: #4a90e2; --ball: #ff9100; --sel: #4fd165; --prop: #f5c542;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font: 13.5px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-    display: flex; flex-direction: column; height: 100vh; overflow: hidden;
-  }
-  header {
-    display: flex; gap: 14px; align-items: center; padding: 8px 14px; flex: none;
-    background: var(--panel); border-bottom: 1px solid var(--line);
-  }
-  header b { font-size: 14.5px; }
-  .tabs { display: flex; gap: 4px; background: #141413; padding: 3px; border-radius: 7px; border: 1px solid var(--line); }
-  .tabs button { background: transparent; border: none; color: var(--muted); padding: 4px 10px; border-radius: 5px;
-    font-size: 12.5px; cursor: pointer; font-weight: 500; }
-  .tabs button.on { background: #3a3a37; color: var(--text); }
-  .prog { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
-  .bar { width: 140px; height: 7px; background: #2e2e2b; border-radius: 4px; overflow: hidden; }
-  .bar i { display: block; height: 100%; background: var(--ok); transition: width .25s; }
+  .bar { width: 140px; }
   #status { margin-left: auto; font-size: 12px; color: var(--muted); }
   #status.ok { color: var(--ok); } #status.err { color: var(--home); }
-  .kbd { display: inline-block; min-width: 18px; padding: 0 5px; border: 1px solid #55554f; border-bottom-width: 2px;
-    border-radius: 4px; font: 11px/16px ui-monospace, Menlo, monospace; text-align: center; color: var(--text); background: #2b2b29; }
 
   main { flex: 1; display: grid; grid-template-columns: 1fr 380px; min-height: 0; }
   #stage { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; min-width: 0; min-height: 0; }
@@ -43,32 +20,18 @@
   #hoverTip { position: absolute; pointer-events: none; padding: 3px 8px; border-radius: 6px; font-size: 12px;
     background: rgba(20,20,19,.92); border: 1px solid #555; display: none; white-space: nowrap; }
   #zoomBtns { position: absolute; right: 10px; top: 10px; display: flex; gap: 4px; }
-  #zoomBtns button, .btn { background: #2b2b29; color: var(--text); border: 1px solid #47473f; border-radius: 6px;
+  #zoomBtns button { background: #2b2b29; color: var(--text); border: 1px solid #47473f; border-radius: 6px;
     padding: 5px 10px; font: inherit; font-size: 12.5px; cursor: pointer; }
   #zoomBtns button.on { border-color: var(--text); }
-  .btn:hover, #zoomBtns button:hover { border-color: #8a8a80; }
+  #zoomBtns button:hover { border-color: #8a8a80; }
 
   #strip { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; flex: none; }
-  .thumb { position: relative; border-radius: 6px; overflow: hidden; cursor: pointer; border: 2px solid transparent;
-    background: #000; }
-  .thumb canvas { display: block; width: 100%; height: auto; }
-  .thumb span { position: absolute; left: 4px; bottom: 3px; font: 11px ui-monospace, Menlo, monospace;
-    background: rgba(0,0,0,.7); padding: 0 4px; border-radius: 3px; }
-  .thumb.gold { border-color: rgba(245,197,66,.55); }
-  .thumb.on { border-color: var(--text); }
   #stripHelp { font-size: 12px; color: var(--muted); display: flex; gap: 14px; flex: none; flex-wrap: wrap; }
 
-  aside { border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
-  .card { padding: 14px 16px; border-bottom: 1px solid var(--line); }
-  .meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; }
-  .badge { padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
-  .badge.dev { background: #2d3b2f; color: #8fdc9b; } .badge.held { background: #3a2f4d; color: #c3a4f5; }
-  .badge.flagged { background: #4a3c14; color: var(--prop); } .badge.tomasz { background: #1f4027; color: var(--ok); }
+  .card { padding: 14px 16px; }
   .badge.implementer { background: #2f3640; color: #9fb7d6; }
   .question { margin-top: 10px; font-size: 15px; line-height: 1.4; }
-  .facts { margin-top: 10px; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 12.5px; }
-  .facts dt { color: var(--muted); } .facts dd { margin: 0; }
-  .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: 0; }
+  .sw { width: 9px; height: 9px; vertical-align: 0; }
   .answer { display: grid; gap: 8px; }
   .answer button { display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left;
     width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #47473f; background: var(--card);
@@ -155,11 +118,11 @@
   <p style="color:var(--muted);font-size:12.5px">The holder is whoever holds or dribbles the ball, mid-bounce and inbounders included; a shooter still holding the ball is the holder. A ball in flight has no holder.</p>
   <form method="dialog"><button class="btn">Close</button></form>
 </dialog>
+<script src="/static/common.js"></script>
 <script>
 "use strict";
 const S = { items: [], tab: "questions", idx: 0, sel: null, stripI: 0, zoom: "close", playing: null, hover: null,
   imgs: new Map() };
-const $ = (id) => document.getElementById(id);
 const view = $("view"), ctx = view.getContext("2d");
 const CLS = { "player": "player", "player-in-possession": "in possession", "player-jump-shot": "jump shot",
   "player-layup-dunk": "layup / dunk", "player-shot-block": "shot block" };
@@ -184,7 +147,6 @@ function who(it, i) {
   const p = person(it, i);
   return p ? `box ${i} · ${p.team || "?"} · ${CLS[p.cls] || p.cls}` : `box ${i}`;
 }
-function teamColor(t) { return t === "home" ? "#e55353" : t === "away" ? "#4a90e2" : "#9c9b92"; }
 
 function region(it, W, H) {
   if (S.zoom === "full") return [0, 0, W, H];
@@ -337,7 +299,6 @@ async function answer(holder) {
     nextOpen();
   } catch (e) { setStatus(`Not saved: ${e.message}`, "err"); }
 }
-function setStatus(t, cls) { const s = $("status"); s.textContent = t; s.className = cls; }
 
 function play() {
   if (S.playing) return stop();

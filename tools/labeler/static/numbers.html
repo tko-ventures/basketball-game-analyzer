@@ -3,16 +3,13 @@
 <head>
 <meta charset="utf-8">
 <title>Number crops</title>
+<link rel="stylesheet" href="/static/common.css">
 <style>
   :root { --bg: #1a1a19; --panel: #232322; --line: #3a3a38; --text: #f0efec; --muted: #9a998f;
           --ok: #5fd35f; --fix: #fab219; --blue: #3987e5; --red: #e5484d; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 -apple-system, Helvetica, Arial, sans-serif;
-         display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
-  header { display: flex; gap: 18px; align-items: center; padding: 8px 16px; background: var(--panel);
-           border-bottom: 1px solid var(--line); flex: none; }
+  body { font: 14px/1.4 -apple-system, Helvetica, Arial, sans-serif; }
+  header { gap: 18px; padding: 8px 16px; }
   header b { font-size: 15px; }
-  .muted { color: var(--muted); }
   #bar { flex: 1; max-width: 360px; height: 8px; background: #2e2e2c; border-radius: 4px; overflow: hidden; display: flex; }
   #bar i { display: block; height: 100%; }
   #sets a { color: var(--muted); text-decoration: none; margin-left: 10px; }
@@ -41,7 +38,7 @@
   #meta { font-size: 13px; color: #c3c2b7; }
   #meta div { margin: 2px 0; }
   #help { font-size: 12px; color: #c3c2b7; margin-top: auto; }
-  kbd { background: #3a3a38; border-radius: 3px; padding: 0 5px; font-size: 11px; color: var(--text); }
+  kbd { padding: 0 5px; }
   #strip { flex: none; display: flex; gap: 6px; padding: 10px 20px 14px; overflow-x: auto; border-top: 1px solid var(--line);
            background: #1d1d1c; }
   .th { flex: none; width: 66px; cursor: pointer; text-align: center; font-size: 11px; color: var(--muted); }
@@ -50,9 +47,7 @@
   .th.fix canvas { border-color: var(--fix); }
   .th.cur canvas { outline: 2px solid var(--blue); outline-offset: 2px; }
   .th.cur { color: var(--text); }
-  #toast { position: fixed; bottom: 110px; left: 50%; transform: translateX(-50%); background: var(--blue); color: #fff;
-           padding: 8px 16px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; }
-  #toast.err { background: var(--red); }
+  #toast { bottom: 110px; left: 50%; transform: translateX(-50%); background: var(--blue); padding: 8px 16px; border-radius: 8px; pointer-events: none; }
   #done { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.6); align-items: center; justify-content: center; }
   #done div { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 24px 30px; font-size: 16px; }
 </style>
@@ -106,13 +101,13 @@
 <div id="strip"></div>
 <div id="toast"></div>
 <div id="done"><div>All crops in this set are answered. Thank you!<br><span class="muted">Esc to keep looking.</span></div></div>
+<script src="/static/common.js"></script>
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
 const SET = params.get("set") || "spotcheck";
 const SETS = { spotcheck: "Spot check", illegible: "Illegible", all: "All crops", reviewed: "Reviewed" };
 const LABEL_WORDS = { illegible: "Illegible", not_number: "Not a number" };
-const $ = (id) => document.getElementById(id);
 
 let crops = [], cur = 0, typed = "", smooth = true, contrast = false, wide = false;
 const images = new Map();
@@ -124,12 +119,6 @@ setInterval(() => {
   $("timer").textContent = `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }, 1000);
 ["keydown", "mousedown", "mousemove"].forEach((e) => addEventListener(e, () => { lastInput = Date.now(); }));
-
-function toast(msg, err = false) {
-  const t = $("toast");
-  t.textContent = msg; t.className = err ? "err" : ""; t.style.opacity = 1;
-  clearTimeout(toast.h); toast.h = setTimeout(() => { t.style.opacity = 0; }, err ? 4000 : 1200);
-}
 
 function frameImage(c) {
   const key = `${c.video}|${c.frame}`;
