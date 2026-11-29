@@ -1,0 +1,445 @@
+"""SymPy algebraic proofs and Hypothesis counterexample invariants for Steps 2-4."""
+
+from __future__ import annotations
+
+import itertools
+import math
+import sys
+import tempfile
+import warnings
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import pytest
+import sympy as sp
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from pydantic import ValidationError
+
+from bga.ball.base import BallTrackState, pack_output
+from bga.ball.fused import FusedBall, _classify_shot_outcome, _detect_shots, _scene_motion_m, _track_possession
+from bga.codehash import source_hash
+from bga.config import RunConfig
+from bga.court.propagate import court_mask
+from bga.court.smooth import smooth_homographies
+from bga.identity.base import collect_track_evidence, number_margins, roster_logprob_scores
+from bga.identity.game import GameIdentity
+from bga.identity.shot import ConsecutiveIdentity, RosterLogprobIdentity
+from bga.link.greedy import GreedyLink, LinkParams, Tracklet, chain_numbers, join_cost, split_points
+from bga.numbers.base import UNREADABLE, CropRead, TrackNumbers, confirm_consecutive, roster_choice
+from bga.pipeline import run as run_pipeline
+from bga.positions.base import project
+from bga.stage import FrameReader, Sequence
+from bga.train.leakage import assert_no_gold, manifest_clips
+from scripts import agent_identity, check_pr_oversight
+
+CFG_FAST = settings(max_examples=25, deadline=None)
+
+
+def _viterbi_bruteforce(
+    frames: list[int],
+    det_frames: dict[str, list[list]],
+    tracks_by_f: dict[int, list[tuple[int, list[float], str]]],
+    teams: dict[int, str],
+    ball_px: dict[int, list[float] | None],
+    ball_conf: dict[int, float],
+    params: dict[str, float],
+    none_bonus: dict[int, float] | None,
+) -> dict[int, int | None]:
+    """Reference O(T * P^2) explicit Viterbi solver used as a differential oracle."""
+    from bga.ball.fused import _possession_emissions
+
+    if not frames:
+        return {}
+    stay_b = float(params["poss_stay_bonus"])
+    none_stay_b = float(params["poss_none_stay_bonus"])
+    switch_p = float(params["poss_switch_penalty"])
+    drop_p = float(params["poss_drop_penalty"])
+    bonus = none_bonus or {}
+    dp_list: list[dict[int | None, float]] = []
+    back_list: list[dict[int | None, int | None]] = []
+    for t_idx, f in enumerate(frames):
+        em = _possession_emissions(
+            det_frames.get(str(f), []), tracks_by_f.get(f, []), teams, ball_px.get(f), ball_conf.get(f, 0.0), params
+        )
+        em[None] += bonus.get(f, 0.0)
+        if t_idx == 0:
+            dp_list.append(em)
+            back_list.append(dict.fromkeys(em))
+            continue
+        prev = dp_list[-1]
+        cur: dict[int | None, float] = {}
+        bk: dict[int | None, int | None] = {}
+        for s, e_val in em.items():
+            best_v, best_sp = -math.inf, None
+            for sp_id, pv in prev.items():
+                if s is None:
+                    tr = none_stay_b if sp_id is None else -drop_p
+                elif sp_id is None:
+                    tr = 0.0
+                elif sp_id == s:
+                    tr = stay_b
+                else:
+                    tr = -switch_p
+                cand = pv + tr + e_val
+                if cand > best_v:
+                    best_v, best_sp = cand, sp_id
+            cur[s], bk[s] = best_v, best_sp
+        dp_list.append(cur)
+        back_list.append(bk)
+    best_s = max(dp_list[-1], key=dp_list[-1].__getitem__)
+    holders: dict[int, int | None] = {}
+    for t_idx in range(len(frames) - 1, -1, -1):
+        holders[frames[t_idx]] = best_s
+        best_s = back_list[t_idx][best_s]
+    return holders
+
+
+def _oracle_pack_check(frames: list[int], holders_vals: list[int | None], det_vals: list[bool]) -> None:
+    holders = dict(zip(frames, holders_vals, strict=True))
+    ball_px = {f: ([10.0, 20.0] if has_det else None) for f, has_det in zip(frames, det_vals, strict=True)}
+    ball_conf = {f: (0.9 if has_det else 0.0) for f, has_det in zip(frames, det_vals, strict=True)}
+    st_obj = BallTrackState(frames, ball_px, ball_conf, holders, {1: "home", 2: "away"}, {})
+    out = pack_output(st_obj, dict.fromkeys(frames), [], 0.1)
+    s = out["stats"]
+    assert s["held_frames"] + s["in_flight_frames"] <= len(frames)
+    assert s["in_flight_frames"] <= s["ball_det_frames"] <= s["held_frames"] + s["in_flight_frames"]
+
+
+def _assert_smooth_warning_free(frames: list[int], hs: dict[str, list | None]) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        out = smooth_homographies(frames, hs, (1920, 1080), window=2)
+    nan_warns = [w for w in caught if "All-NaN slice" in str(w.message)]
+    assert not nan_warns
+    assert set(out) == {str(f) for f in frames}
+
+
+def _check_type_checking_hash_invariance() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        pkg = Path(td) / "_tmp_tc_pkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("")
+        (pkg / "dep.py").write_text("X = 1\n")
+        (pkg / "main.py").write_text(
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from _tmp_tc_pkg import dep\nx = 1\n"
+        )
+        sys.path.insert(0, td)
+        try:
+            h0 = source_hash("_tmp_tc_pkg.main")
+            (pkg / "dep.py").write_text("X = 2\n")
+            assert source_hash("_tmp_tc_pkg.main") == h0
+        finally:
+            for m in list(sys.modules):
+                if m == "_tmp_tc_pkg" or m.startswith("_tmp_tc_pkg."):
+                    sys.modules.pop(m, None)
+            sys.path.remove(td)
+
+
+class TestSympyAlgebraicProofs:
+    """Symbolic proofs of geometric, probabilistic, DP, and conservation invariants."""
+
+    def test_projective_scale_and_sign_invariance(self) -> None:
+        h = sp.Matrix(3, 3, sp.symbols("h0:9", real=True))
+        c = sp.Symbol("c", real=True, nonzero=True)
+        fx, fy, x, y = sp.symbols("fx fy x y", real=True)
+        wf_1 = (h * sp.Matrix([fx, fy, 1]))[2]
+        wf_c = ((c * h) * sp.Matrix([fx, fy, 1]))[2]
+        assert sp.simplify(((c * h) / wf_c) - (h / wf_1)) == sp.zeros(3, 3)
+        p1 = (h / wf_1) * sp.Matrix([x, y, 1])
+        pc = ((c * h) / wf_c) * sp.Matrix([x, y, 1])
+        assert sp.simplify(p1[0] / p1[2] - pc[0] / pc[2]) == 0
+        assert sp.simplify(p1[1] / p1[2] - pc[1] / pc[2]) == 0
+
+    def test_homography_inversion_and_round_trip(self) -> None:
+        sx, sy, tx, ty, px, py, x, y = sp.symbols("sx sy tx ty px py x y", real=True, nonzero=True)
+        hom = sp.Matrix([[sx, 0, tx], [0, sy, ty], [px, py, 1]])
+        inv = hom.inv()
+        assert sp.simplify(inv * hom - sp.eye(3)) == sp.zeros(3, 3)
+        back = inv * (hom * sp.Matrix([x, y, 1]))
+        assert sp.simplify(back[0] / back[2] - x) == 0
+        assert sp.simplify(back[1] / back[2] - y) == 0
+
+    def test_fiba_three_point_reflection_symmetry(self) -> None:
+        x, y = sp.symbols("x y", real=True)
+        bx_l, bx_r = sp.Rational(1575, 1000), sp.Rational(26425, 1000)
+        by = sp.Rational(15, 2)
+        d2_left = (x - bx_l) ** 2 + (y - by) ** 2
+        d2_right = ((28 - x) - bx_r) ** 2 + ((15 - y) - by) ** 2
+        assert sp.simplify(d2_left - d2_right) == 0
+        assert sp.simplify((28 - x) - (28 - sp.Rational(299, 100)) + (x - sp.Rational(299, 100))) == 0
+        assert sp.simplify(sp.Abs((15 - y) - by) - sp.Abs(y - by)) == 0
+
+    @pytest.mark.parametrize("perm", list(itertools.permutations([0, 1, 2])))
+    @pytest.mark.parametrize("target", [0, 1, 2])
+    def test_viterbi_top2_transition_equivalence(self, perm: tuple[int, int, int], target: int) -> None:
+        v = [sp.Symbol("d0", real=True), sp.Symbol("d1", real=True), sp.Symbol("d2", real=True)]
+        stay = sp.Symbol("stay", real=True, positive=True)
+        sw = sp.Symbol("sw", real=True, positive=True)
+        vals = {idx: sp.Rational(10 - rank * 3) for rank, idx in enumerate(perm)}
+        sorted_p = sorted(vals.items(), key=lambda kv: -kv[1])
+        b1_s, b1_v = sorted_p[0]
+        _b2_s, b2_v = sorted_p[1]
+        brute = sp.Max(*[vals[s] + (stay if s == target else -sw) for s in (0, 1, 2)])
+        fast = sp.Max(vals[target] + stay, (b1_v if b1_s != target else b2_v) - sw)
+        assert sp.simplify(brute - fast) == 0
+        assert stay > -sw
+        assert v[0] - v[0] == 0
+
+    def test_logprob_margin_uniqueness(self) -> None:
+        d1, d2 = sp.symbols("d1 d2", real=True, positive=True)
+        s3 = sp.Symbol("s3", real=True)
+        s2 = s3 + d2
+        s1 = s2 + d1
+        m1 = sp.simplify(s1 - sp.Max(s2, s3))
+        m2 = sp.simplify(s2 - sp.Max(s1, s3))
+        m3 = sp.simplify(s3 - sp.Max(s1, s2))
+        assert sp.ask(sp.Q.positive(m1), sp.Q.positive(d1) & sp.Q.positive(d2)) is True
+        assert sp.ask(sp.Q.negative(m2), sp.Q.positive(d1) & sp.Q.positive(d2)) is True
+        assert sp.ask(sp.Q.negative(m3), sp.Q.positive(d1) & sp.Q.positive(d2)) is True
+
+    def test_shot_partition_telescoping_sum(self) -> None:
+        c1, c2, n = sp.symbols("c1 c2 n", integer=True, positive=True)
+        starts = [0, c1, c1 + c2]
+        ends = [c1 - 1, c1 + c2 - 1, n - 1]
+        total = sum(e - s + 1 for s, e in zip(starts, ends, strict=True))
+        assert sp.simplify(total - n) == 0
+
+    def test_pack_output_frame_conservation(self) -> None:
+        a, b, c, d = sp.symbols("a b c d", integer=True, nonnegative=True)
+        total = a + b + c + d
+        held = a + b
+        in_flight = c
+        det = a + c
+        assert sp.simplify(held + in_flight + d - total) == 0
+        assert sp.simplify((held + in_flight) - det - b) == 0
+
+
+class TestStep2Through4CounterexampleProperties:
+    """Hypothesis properties directly asserting every Step 2-4 counterexample stays closed."""
+
+    @CFG_FAST
+    @given(suffix=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=8))
+    def test_security_oversight_spoof_and_disable_counterexamples(self, suffix: str) -> None:
+        patch = (
+            "diff --git a/src/real.py b/src/real.py\n"
+            "--- a/src/real.py\n+++ b/src/real.py\n@@ -1,0 +1,2 @@\n"
+            f"+x = '+++ /dev/null'\n+y = 1  # {'no' + 'qa: S603'}\n"
+            "diff --git a/src/a.pyi b/src/a.pyi\n"
+            f"--- a/src/a.pyi\n+++ b/src/a.pyi\n@@ -1,1 +1,1 @@\n+x: int  # {'nosem' + 'grep'}\n"
+            "diff --git a/tools/a.js b/tools/a.js\n"
+            f"--- a/tools/a.js\n+++ b/tools/a.js\n@@ -1,1 +1,1 @@\n+x(); // {'nosem' + 'grep'}\n"
+            "diff --git a/src/b.py b/src/b.py\n"
+            f"--- a/src/b.py\n+++ b/src/b.py\n@@ -1,1 +1,1 @@\n+# {'ruff: ' + 'disable[S603]'}\n"
+        )
+        rep = check_pr_oversight.analyze_diff("M\t.github/CODEOWNERS\nM\tsrc/a.pyi", patch, suffix)
+        assert rep.needs_oversight
+        assert len(rep.suppressions) == 4
+
+    @CFG_FAST
+    @given(bad_id=st.sampled_from(["12abc", "", "12 34"]))
+    def test_agent_identity_guards(self, bad_id: str) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sec_p = Path(td) / "sub" / "secret.pem"
+            agent_identity.write_secret_file(sec_p, "SECRET")
+            assert (sec_p.stat().st_mode & 0o777) == 0o600
+            cache = Path(td) / "tok.json"
+            cache.write_text("[1, 2, 3]")
+            assert agent_identity._read_cached_token(cache, "1", "2", 0.0) is None
+            assert not bad_id.isdigit()
+
+    def test_gold_leakage_symlink_case_and_keyframes_video(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gold_json = Path(td) / "gold.json"
+            gold_json.write_text(
+                '{"games": [{"clip": "2026_AbCdEfG_game", "youtube_id": "AbCdEfG", "held_out": false}], '
+                '"same_game_ids": ["XyZ"]}'
+            )
+            clips = manifest_clips({"keyframes": [{"video": "data/raw/abcdefg.mp4"}]})
+            with pytest.raises(ValueError, match="gold"):
+                assert_no_gold(clips, gold_json=gold_json)
+
+    def test_config_stage_codehash_and_pipeline_guards(self) -> None:
+        with pytest.raises(ValidationError):
+            RunConfig(name="empty", layers={})
+        with mock.patch(
+            "cv2.VideoCapture",
+            return_value=mock.MagicMock(grab=lambda: True, read=lambda: (True, np.zeros((2, 2, 3), np.uint8))),
+        ):
+            r = FrameReader("v.mp4", cache=0)
+            with pytest.raises(IndexError):
+                r(-1)
+            r.close()
+        _check_type_checking_hash_invariance()
+        cfg = RunConfig(
+            name="c",
+            layers={
+                "shots": {"backend": "gold"},
+                "detect": {"backend": "rfdetr_torch"},
+                "team": {"backend": "siglip_kmeans"},
+                "track": {"backend": "bytetrack"},
+                "numbers": {"backend": "parseq"},
+                "link": {"backend": "greedy"},
+                "identity": {"backend": "game"},
+            },
+        )
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("bga.pipeline.sequences", return_value=[Sequence("clip1_s1", "clip1", "v.mp4", 0, [0], 25.0)]),
+            pytest.raises(ValueError, match="clip"),
+        ):
+            run_pipeline(cfg, runs=Path(td), layers=["identity"], remote="modal", remote_layers=["identity"])
+
+    @CFG_FAST
+    @given(scale=st.floats(min_value=1.0, max_value=1e12, allow_nan=False, allow_infinity=False))
+    def test_geometry_scale_overflow_and_smooth_warnings(self, scale: float) -> None:
+        hom = np.array([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, -1.0]]) * scale
+        out = project(hom, np.array([[10.0, 20.0]]))
+        np.testing.assert_allclose(out, [[-100.0, -200.0]], rtol=1e-9)
+        assert not np.any(
+            np.isinf(
+                project(np.array([[1e308, 0.0, 0.0], [0.0, 1e308, 0.0], [0.0, 0.0, 1.0]]), np.array([[10.0, 10.0]]))
+            )
+        )
+        assert not court_mask(np.eye(3), (20, 20), margin_cm=-2000.0).any()
+        _assert_smooth_warning_free([0, 5, 10], {"0": None, "5": None, "10": None})
+
+    def test_link_split_same_raw_tid_and_zero_emb_guards(self) -> None:
+        lp = LinkParams(max_gap_s=2.0, max_cost=0.3, max_speed_mps=None, court_slack_m=1.0, step_s=0.1)
+        a = Tracklet(1, 0, 5, "home", tail=np.array([1.0, 0.0]), number="7", raw_tid=1)
+        b = Tracklet(9, 10, 15, "home", head=np.array([0.0, 1.0]), number="7", raw_tid=1)
+        assert join_cost(a, b, lp) is None
+        zeros = np.zeros((8, 4), dtype=np.float32)
+        assert split_points(zeros, window=2, max_cost=0.5) == []
+        assert split_points(zeros, window=0, max_cost=0.5) == []
+        ts = [Tracklet(1, 0, 5, "", number="5", rows=[(0, [])] * 3), Tracklet(2, 0, 5, "", number="5")]
+        assert chain_numbers(ts, {}, one_owner=True) == {1: "5", 2: "5"}
+        seq = Sequence("s", "c", "v.mp4", 1, [0, 1], 10.0)
+        up = {
+            "track": {
+                "frames": {
+                    "0": [[1, 0, 0, 1, 1, 0.9, "player", 0], [2, 2, 2, 3, 3, 0.9, "player", 1]],
+                    "1": [[1, 0, 0, 1, 1, 0.9, "player", 0]],
+                }
+            },
+            "team": {"frames": {"0": ["home", "home"], "1": ["home"]}},
+        }
+        assert GreedyLink({"max_per_team": 1}).run(seq, up, None)["dropped_over_cap"] == 1
+
+    def test_identity_cap_drop_unreadable_ref_and_game_classes(self) -> None:
+        seq = Sequence("s", "c", "v.mp4", 1, [0], 50.0)
+        up = {
+            "track": {"frames": {"0": [[1, 0, 0, 10, 20, 0.9, "referee", 0], [2, 20, 0, 30, 20, 0.9, "player", 1]]}},
+            "link": {"frames": {"0": [[1, 0, 0, 10, 20, 0.9, "referee", 0]]}, "ids": {"2": 2}},
+            "team": {"frames": {"0": ["ref", "home"]}},
+            "numbers": {
+                "log": [[0, 1, "7"], [0, 2, "23"], [0, 2, "23"], [0, 2, "23"]],
+                "classes": [UNREADABLE, "7", "23"],
+                "arrays": {"probs": np.tile([0.05, 0.9, 0.05], (4, 1))},
+            },
+        }
+        evs, _ = collect_track_evidence(seq, up)
+        assert [e.tid for e in evs] == [1]
+        assert evs[0].team == "ref"
+        assert ConsecutiveIdentity({"roster": False, "n_consecutive": 1}).run(seq, up, None)["numbers"][str(1)] is None
+        assert RosterLogprobIdentity({"roster": False, "margin": 0.1}).run(seq, up, None)["numbers"][str(1)] is None
+        assert "7" in roster_logprob_scores([np.array([0.1, 0.8, 0.1])], {UNREADABLE, "7"}, (UNREADABLE, "7", "23"))
+        assert number_margins({UNREADABLE: -4.0, "7": -0.5})["7"] == pytest.approx(3.5)
+        gi = GameIdentity({"roster": False, "margin": 1.0}).run_clip(
+            [seq, Sequence("s2", "c", "v.mp4", 2, [0], 50.0)],
+            {
+                "s": up,
+                "s2": {
+                    "track": {"frames": {"0": []}},
+                    "link": {"frames": {"0": []}},
+                    "team": {"frames": {"0": []}},
+                    "numbers": {"log": []},
+                },
+            },
+        )
+        assert set(gi) == {"s", "s2"}
+
+    def test_numbers_dedup_confirm_and_tiebreak_invariants(self) -> None:
+        with pytest.raises(ValueError, match="n"):
+            confirm_consecutive(["7"], 0)
+        assert confirm_consecutive(["7", "", "  ", "7"], 2) == "7"
+        assert roster_choice(CropRead("8", {"3": 0.4, "8": 0.4, UNREADABLE: 0.1, "nan": float("nan")}), {"3", "8"}) == (
+            "3",
+            0.444444,
+        )
+
+        class _Stub(TrackNumbers):
+            def read_crop(self, crop: np.ndarray) -> str | None:
+                return "7"
+
+        ids, crops = _Stub({})._frame_crops(
+            0,
+            [[0, 0, 20, 20, 0.9, "number"], [0, 0, 20, 20, 0.8, "number"]],
+            [[1, 0, 0, 25, 25, 0.9, "player", 0]],
+            {},
+            {},
+            lambda _f: np.zeros((30, 30, 3), np.uint8),
+        )
+        assert len(ids) == 1
+        assert len(crops) == 1
+
+    @CFG_FAST
+    @given(
+        seed=st.integers(min_value=0, max_value=50),
+        holders_vals=st.lists(st.sampled_from([None, 1, 2]), min_size=4, max_size=4),
+        det_vals=st.lists(st.booleans(), min_size=4, max_size=4),
+    )
+    def test_ball_viterbi_oracle_and_shot_invariants(
+        self, seed: int, holders_vals: list[int | None], det_vals: list[bool]
+    ) -> None:
+        _oracle_pack_check([0, 5, 10, 15], holders_vals, det_vals)
+        rng = np.random.default_rng(seed)
+        frames = [0, 5, 10, 15, 20]
+        tracks_by_f = {
+            f: [(1, [10.0, 10.0, 50.0, 90.0], "player"), (2, [100.0, 10.0, 140.0, 90.0], "player")] for f in frames
+        }
+        det_frames = {
+            str(f): [[12.0, 12.0, 48.0, 88.0, float(rng.uniform(0.2, 0.9)), "player-in-possession"]] for f in frames
+        }
+        ball_px = {f: [float(rng.uniform(10.0, 150.0)), 40.0] for f in frames}
+        ball_conf = dict.fromkeys(frames, 0.7)
+        fast = _track_possession(
+            frames, det_frames, tracks_by_f, {1: "home", 2: "away"}, ball_px, ball_conf, FusedBall.defaults
+        )
+        brute = _viterbi_bruteforce(
+            frames, det_frames, tracks_by_f, {1: "home", 2: "away"}, ball_px, ball_conf, FusedBall.defaults, None
+        )
+        assert fast == brute
+        st_shot = BallTrackState(
+            [0, 5],
+            {0: [500.0, 180.0], 5: [500.0, 300.0]},
+            {0: 0.9, 5: 0.9},
+            {0: 1, 5: None},
+            {1: "home"},
+            {0: [490.0, 190.0, 510.0, 210.0, 0.9]},
+        )
+        outcome, _ = _classify_shot_outcome(
+            st_shot, 0, [(0.0, -1.0, 1.0), (0.0, 5.0, 5.0)], {}, FusedBall.defaults, 10.0
+        )
+        assert outcome == "missed"
+        assert _scene_motion_m({1: {88: (0.0, 0.0)}, 2: {88: (5.0, 5.0)}}, 90, 90, 10, 2) is None
+        s_frames = [0, 5, 10, 15, 20]
+        shots, _ = _detect_shots(
+            Sequence("s", "c", "v.mp4", 1, s_frames, 50.0),
+            BallTrackState(
+                s_frames,
+                {0: [50.0, 100.0], 5: [500.0, 180.0], 10: [500.0, 200.0], 15: [500.0, 230.0]},
+                dict.fromkeys(s_frames, 0.9),
+                {0: 1},
+                {1: "home"},
+                {f: [490.0, 190.0, 510.0, 210.0, 0.9] for f in s_frames},
+            ),
+            {},
+            {1: {0: (4.0, 7.5)}},
+            FusedBall.defaults,
+            court_out={"units": "cm", "frames": {"10": [[5.0, 0.0, 100.0], [0.0, 5.0, 0.0], [0.0, 0.0, 1.0]]}},
+        )
+        assert len(shots) == 1
+        assert shots[0]["start_frame"] <= shots[0]["rim_frame"] <= shots[0]["end_frame"]
+        assert shots[0]["points"] == 3

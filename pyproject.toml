@@ -55,7 +55,7 @@ parseq = [
 ]
 
 [dependency-groups]
-dev = ["pre-commit>=4.0", "pytest>=8.3", "ruff==0.17.6"]
+dev = ["hypothesis>=6.130", "pre-commit>=4.0", "pytest>=8.3", "ruff==0.17.6"]
 
 [build-system]
 requires = ["hatchling"]
