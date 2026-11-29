@@ -39,7 +39,10 @@ def court_to_image(hom: np.ndarray, floor_px: tuple[float, float] = (960.0, 648.
     """
     hom = np.asarray(hom, dtype=np.float64)
     inv = np.linalg.inv(hom)
-    return -inv if (hom @ [floor_px[0], floor_px[1], 1.0])[2] < 0 else inv
+    if (hom @ [floor_px[0], floor_px[1], 1.0])[2] < 0:
+        inv = -inv
+    norm3 = float(np.linalg.norm(inv[2]))
+    return inv / norm3 if norm3 > 0.0 else inv
 
 
 def court_mask(hom: np.ndarray, shape: tuple[int, int], margin_cm: float = -50.0) -> np.ndarray:
@@ -59,8 +62,10 @@ def court_mask(hom: np.ndarray, shape: tuple[int, int], margin_cm: float = -50.0
         ((150, 280), 255, 0)
 
     """
-    to_img = court_to_image(hom, (shape[1] / 2, shape[0] * 0.6))
     length, width = COURT_CM
+    if length + 2.0 * margin_cm <= 0.0 or width + 2.0 * margin_cm <= 0.0:
+        return np.zeros(shape, np.uint8)
+    to_img = court_to_image(hom, (shape[1] / 2, shape[0] * 0.6))
     corners = np.array(
         [
             [-margin_cm, -margin_cm],
@@ -76,10 +81,13 @@ def court_mask(hom: np.ndarray, shape: tuple[int, int], margin_cm: float = -50.0
         for a, b in zip(corners, np.roll(corners, -1, axis=0), strict=True)
         for t in np.linspace(0, 1, 20, endpoint=False)
     ]
-    p = np.c_[np.array(pts), np.ones(len(pts))] @ to_img.T
-    keep = p[:, 2] > 1e-9
+    with np.errstate(all="ignore"):
+        p = np.c_[np.array(pts), np.ones(len(pts))] @ to_img.T
+        keep = np.isfinite(p[:, 2]) & (p[:, 2] > 1e-9) & np.all(np.isfinite(p[:, :2]), axis=1)
+        q = p[keep, :2] / p[keep, 2:3]
+    q = q[np.all(np.isfinite(q), axis=1)]
     # a court partly behind the camera reaches far out of the frame: clip before converting
-    poly = np.clip(p[keep, :2] / p[keep, 2:3], -1e5, 1e5).astype(np.int32)
+    poly = np.clip(q, -1e5, 1e5).astype(np.int32)
     mask = np.zeros(shape, np.uint8)
     if len(poly) >= 3:
         cv2.fillPoly(mask, [cv2.convexHull(poly)], 255)
@@ -105,13 +113,17 @@ def landmarks(hom: np.ndarray, vertices: np.ndarray, wh: tuple[int, int], margin
 
     """
     to_img = court_to_image(hom, (wh[0] / 2, wh[1] * 0.6))
-    p = np.c_[vertices, np.ones(len(vertices))] @ to_img.T
+    with np.errstate(all="ignore"):
+        p = np.c_[vertices, np.ones(len(vertices))] @ to_img.T
     out = []
     for x, y, w in p:
-        if w <= 1e-9:
+        if not (np.isfinite(w) and w > 1e-9 and np.isfinite(x) and np.isfinite(y)):
             out.append([0.0, 0.0, 0])
             continue
-        x, y = x / w, y / w
-        vis = 2 if -margin <= x < wh[0] + margin and -margin <= y < wh[1] + margin else 0
-        out.append([round(float(x), 1), round(float(y), 1), vis])
+        qx, qy = x / w, y / w
+        if not (np.isfinite(qx) and np.isfinite(qy)):
+            out.append([0.0, 0.0, 0])
+            continue
+        vis = 2 if -margin <= qx < wh[0] + margin and -margin <= qy < wh[1] + margin else 0
+        out.append([round(float(qx), 1), round(float(qy), 1), vis])
     return out

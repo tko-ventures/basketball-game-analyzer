@@ -27,16 +27,38 @@ def _grid(wh: tuple[int, int], nx: int = 12, ny: int = 8, top: float = 0.2, bott
     return np.array([[x, y] for y in ys for x in xs], dtype=np.float64)
 
 
-def _map(hom: np.ndarray | list[list[float]], pts: np.ndarray, margin_cm: float) -> np.ndarray:
+def _map(
+    hom: np.ndarray | list[list[float]],
+    pts: np.ndarray,
+    margin_cm: float,
+    floor_px: tuple[float, float] = (960.0, 648.0),
+) -> np.ndarray:
     """Court positions (cm) of image points under H; NaN where off the floor or behind the horizon."""
-    p = np.c_[pts, np.ones(len(pts))] @ np.asarray(hom, dtype=np.float64).T
-    with np.errstate(divide="ignore", invalid="ignore"):
+    h = np.asarray(hom, dtype=np.float64)
+    out = np.full((len(pts), 2), np.nan, dtype=np.float64)
+    if h.shape != (3, 3) or not np.all(np.isfinite(h)):
+        return out
+    w_floor = float(h[2, 0] * floor_px[0] + h[2, 1] * floor_px[1] + h[2, 2])
+    denom = w_floor if w_floor != 0.0 else float(np.linalg.norm(h[2]))
+    if denom == 0.0 or not np.isfinite(denom):
+        return out
+    hs = h / denom
+    if not np.all(np.isfinite(hs)):
+        return out
+    with np.errstate(all="ignore"):
+        p = np.c_[pts, np.ones(len(pts))] @ hs.T
         c = p[:, :2] / p[:, 2:3]
-    sign = np.sign(np.median(p[:, 2]))
-    ok = (p[:, 2] * sign > 1e-9) & (c[:, 0] > -margin_cm) & (c[:, 0] < COURT_CM[0] + margin_cm)
-    ok &= (c[:, 1] > -margin_cm) & (c[:, 1] < COURT_CM[1] + margin_cm)
-    c[~ok] = np.nan
-    return c
+    ok = (
+        np.isfinite(p[:, 2])
+        & (p[:, 2] > 1e-9)
+        & np.all(np.isfinite(c), axis=1)
+        & (c[:, 0] > -margin_cm)
+        & (c[:, 0] < COURT_CM[0] + margin_cm)
+        & (c[:, 1] > -margin_cm)
+        & (c[:, 1] < COURT_CM[1] + margin_cm)
+    )
+    out[ok] = c[ok]
+    return out
 
 
 def smooth_homographies(
@@ -66,7 +88,10 @@ def smooth_homographies(
     if window <= 0:
         return mappings
     grid = _grid(wh)
-    mapped = [None if mappings.get(str(f)) is None else _map(mappings[str(f)], grid, margin_m * 100) for f in frames]
+    floor_px = (wh[0] / 2.0, wh[1] * 0.6)
+    mapped = [
+        None if mappings.get(str(f)) is None else _map(mappings[str(f)], grid, margin_m * 100, floor_px) for f in frames
+    ]
     out: dict[str, list | None] = {}
     for i, f in enumerate(frames):
         near = [m for m in mapped[max(0, i - window) : i + window + 1] if m is not None]
@@ -74,13 +99,15 @@ def smooth_homographies(
             out[str(f)] = None
             continue
         stack = np.stack(near)  # (frames, points, 2)
-        with np.errstate(all="ignore"):
-            counts = np.sum(~np.isnan(stack[:, :, 0]), axis=0)
-            med = np.nanmedian(stack, axis=0)
+        counts = np.sum(~np.isnan(stack[:, :, 0]), axis=0)
         keep = counts >= max(2, (len(near) + 1) // 2)
         if keep.sum() < 8:
             out[str(f)] = mappings.get(str(f))
             continue
-        fit, _ = cv2.findHomography(grid[keep].astype(np.float32), med[keep].astype(np.float32), 0)
-        out[str(f)] = None if fit is None else np.round(fit, 8).tolist()
+        med = np.nanmedian(stack[:, keep, :], axis=0)
+        fit, _ = cv2.findHomography(grid[keep].astype(np.float32), med.astype(np.float32), 0)
+        if fit is None or not np.all(np.isfinite(fit)) or abs(float(np.linalg.det(fit))) < 1e-12:
+            out[str(f)] = mappings.get(str(f))
+        else:
+            out[str(f)] = np.round(fit, 8).tolist()
     return out

@@ -19,6 +19,8 @@ import statistics
 import time
 from typing import Any, ClassVar, Literal
 
+import numpy as np
+
 from bga.ball.base import (
     BallTrackState,
     bbox_iou,
@@ -34,6 +36,7 @@ from bga.ball.base import (
     shot_points,
     track_teams_map,
 )
+from bga.positions.base import court_scale, project
 from bga.registry import register
 from bga.stage import BaseBackend, FrameReader, Sequence
 
@@ -486,7 +489,7 @@ def _apply_ball_proximity(
             scores[tid] += w * (1.0 - d / max_r)
         elif far_w > 0.0 and max_r > 0.0:
             scores[tid] -= far_w * min(1.0, (d - max_r) / max_r)
-    if nearest_d > max_r * 1.35:
+    if max_r > 0.0 and nearest_d > max_r * 1.35:
         scores[None] += float(params["poss_flight_bonus"])
 
 
@@ -636,7 +639,7 @@ def _classify_shot_outcome(
         ndx, ndy, dist = pt
         if (ndy < -0.45 or abs(ndx) > 1.25) and not (local_rw > 0.0 and dist > local_rw):
             return "missed", state.frames[j]
-        if abs(ndx) <= 0.85 and ndy >= 0.45:
+        if abs(ndx) <= 0.85 and 0.45 <= ndy <= 3.0:
             net_hits += 1
             end_f = state.frames[j]
             if net_hits >= 2 or ndy >= 1.1:
@@ -812,7 +815,7 @@ def _find_shooter(
     team = _possession_team(state, start, window)
     if shooter is None or team is None or state.teams.get(shooter) == team:
         return shooter, release
-    lo = max(0, start - lookback)
+    lo = max(0, start - max(lookback, window))
     for j in range(start, lo - 1, -1):
         tid = state.holders.get(state.frames[j])
         if tid is not None and state.teams.get(tid) == team:
@@ -835,7 +838,8 @@ def _scene_motion_m(
 
     """
     moves = []
-    f_lo, f_hi = frame - window, frame - window + tol
+    f_lo = frame - window
+    f_hi = min(frame - window + tol, frame - tol - 1) if window > 0 else frame - window + tol
     l_lo, l_hi = frame - tol, frame
     for track in pos_by_tid.values():
         first_f = last_f = -1
@@ -844,7 +848,7 @@ def _scene_motion_m(
                 first_f = f
             if l_lo <= f <= l_hi and f > last_f:
                 last_f = f
-        if first_f >= 0 and last_f >= 0:
+        if first_f >= 0 and last_f > first_f:
             x0, y0 = track[first_f]
             x1, y1 = track[last_f]
             moves.append(math.hypot(x1 - x0, y1 - y0))
@@ -890,6 +894,27 @@ def _is_free_throw(
     return motion is not None and motion <= limit
 
 
+def _target_basket(
+    rim_f: int,
+    rims: dict[int, list[float]],
+    court_out: dict[str, Any] | None,
+    pt: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    """Resolve target basket ``(bx, by)`` from projected rim centre when reliable, else nearest basket."""
+    rim_box = rims.get(rim_f)
+    if rim_box is not None and court_out is not None:
+        entry = court_out.get("frames", {}).get(str(rim_f))
+        hom = entry.get("H") if isinstance(entry, dict) else entry
+        if hom is not None:
+            rx, ry, _ = _rim_center_w(rim_box)
+            rp = project(hom, np.array([[rx, ry]], dtype=np.float64))[0] * court_scale(court_out)
+            if np.all(np.isfinite(rp)):
+                rx_m, ry_m = float(rp[0]), float(rp[1])
+                if -10.0 <= rx_m <= 38.0 and -10.0 <= ry_m <= 25.0 and abs(rx_m - 14.0) >= 2.0:
+                    return nearest_basket(rx_m, ry_m)
+    return nearest_basket(pt[0], pt[1]) if pt is not None else None
+
+
 def _detect_shots(
     seq: Sequence,
     state: BallTrackState,
@@ -899,6 +924,7 @@ def _detect_shots(
     *,
     rel: list[tuple[float, float, float] | None] | None = None,
     clusters: list[list[int]] | None = None,
+    court_out: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, tuple[float, float]]]:
     """Detect shot attempts, outcomes, shooters, and 2/3-point values from rim-arrival trajectories.
 
@@ -924,13 +950,14 @@ def _detect_shots(
         if shooter_tid is None and params.get("shot_require_shooter", False):
             continue
         outcome, end_f = _classify_shot_outcome(state, rim_idx, rel, det_frames, params, eff_fps)
-        start_f = release_f if release_f is not None else state.frames[max(0, cl[0] - fallback_pre)]
+        start_f = min(release_f if release_f is not None else state.frames[max(0, cl[0] - fallback_pre)], rim_f)
+        end_f = max(end_f, rim_f)
         pt = (
             pos_by_tid.get(shooter_tid, {}).get(release_f)
             if shooter_tid is not None and release_f is not None
             else None
         )
-        basket = nearest_basket(pt[0], pt[1]) if pt is not None else None
+        basket = _target_basket(rim_f, state.rims, court_out, pt)
         if basket is not None:
             anchors[rim_f] = basket
         pts = shot_points(pt[0], pt[1], basket) if pt is not None else 2
@@ -1062,7 +1089,9 @@ class FusedBall(BaseBackend):
         loose = _loose_ball_bonus(seq.frames, clusters, rel, self.p, eff_fps)
         holders = _track_possession(seq.frames, det_frames, tracks_by_f, teams, ball_px, ball_conf, self.p, loose)
         state = BallTrackState(seq.frames, ball_px, ball_conf, holders, teams, rims)
-        shots, anchors = _detect_shots(seq, state, det_frames, pos_by_tid, self.p, rel=rel, clusters=clusters)
+        shots, anchors = _detect_shots(
+            seq, state, det_frames, pos_by_tid, self.p, rel=rel, clusters=clusters, court_out=court_out
+        )
         pos_2d = interpolate_ball_2d(
             seq.frames,
             holders,

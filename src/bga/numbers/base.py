@@ -21,6 +21,7 @@ roster.
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Iterable
 from collections.abc import Sequence as Seq
@@ -32,6 +33,7 @@ import numpy as np
 
 from bga.stage import Backend as NumbersBackend  # noqa: F401  # re-exported: the numbers layer's backend protocol
 from bga.stage import BaseBackend, FrameReader, Sequence
+from bga.team.base import REF_TEAM
 
 #: Folder of the PLK roster files (``scripts/fetch_rosters.py``).
 ROSTERS = Path("data/rosters")
@@ -78,9 +80,11 @@ def confirm_consecutive(values: Iterable[str | None], n: int) -> str | None:
         True
 
     """
+    if n < 1:
+        raise ValueError(f"n must be >= 1, got {n}")
     last, streak = None, 0
     for v in values:
-        if v is None:
+        if v is None or not str(v).strip():
             continue
         streak = streak + 1 if v == last else 1
         last = v
@@ -156,11 +160,15 @@ def roster_choice(read: CropRead, roster: set[str]) -> tuple[str | None, float |
     """
     if read.probs is None:
         return (read.value if not roster or read.value in roster else None), None
-    keep = {k: v for k, v in read.probs.items() if not roster or k in roster or k == UNREADABLE}
+    keep = {
+        k: float(v)
+        for k, v in read.probs.items()
+        if (not roster or k in roster or k == UNREADABLE) and math.isfinite(v) and v >= 0.0
+    }
     total = sum(keep.values())
-    if total <= 0:
+    if total <= 0.0:
         return None, None
-    best = max(keep, key=lambda k: (keep[k], k == UNREADABLE))
+    best = min(keep, key=lambda k: (-keep[k], 0 if k == UNREADABLE else 1, k))
     return (None if best == UNREADABLE else best), round(keep[best] / total, 6)
 
 
@@ -253,23 +261,30 @@ class TrackNumbers(BaseBackend):
         reads: dict[int, int],
         read: FrameReader,
     ) -> tuple[list[int], list[np.ndarray]]:
-        """Collect the eligible ``(track_id, crop)`` reads on one frame, updating ``reads`` counts."""
-        nums = [d for d in dets if d[5] == "number" and d[4] >= self.p["min_score"]]
+        """Collect eligible ``(track_id, crop)`` reads on one frame (at most one per track), updating ``reads``."""
+        nums = sorted(
+            (d for d in dets if d[5] == "number" and d[4] >= self.p["min_score"]),
+            key=lambda d: (-float(d[4]), d[0], d[1]),
+        )
         rows = [r for r in tracks if r[6] != "referee"]
         ids: list[int] = []
         crops: list[np.ndarray] = []
+        seen_tids: set[int] = set()
         img = None
         for d in nums:
             best_ov, best = max(((ios(d[:4], r[1:5]), r) for r in rows), key=lambda pair: pair[0], default=(0.0, None))
             if best is None or best_ov < self.p["min_ios"]:
                 continue
             tid = best[0]
+            if tid in seen_tids:
+                continue
             if (self.p["stop_on_confirm"] and tid in done) or reads.get(tid, 0) >= self.p["max_reads_per_track"]:
                 continue
             img = read(f) if img is None else img
             crop = number_crop(img, d[:4], self.p["pad"])
             if crop.size == 0:
                 continue
+            seen_tids.add(tid)
             reads[tid] = reads.get(tid, 0) + 1
             ids.append(tid)
             crops.append(crop)
@@ -297,6 +312,7 @@ class TrackNumbers(BaseBackend):
         from sports.common.temporal import ConsecutiveValueTracker
 
         dets, tracks = upstream["detect"]["frames"], upstream["track"]["frames"]
+        team_frames = (upstream.get("team") or {}).get("frames", {})
         confirm = ConsecutiveValueTracker(n_consecutive=self.p["n_consecutive"])
         done: dict[int, str] = {}
         reads: dict[int, int] = {}
@@ -306,7 +322,13 @@ class TrackNumbers(BaseBackend):
         for j, f in enumerate(seq.frames):
             if j % self.p["read_every"]:
                 continue
-            ids, crops = self._frame_crops(f, dets[str(f)], tracks[str(f)], done, reads, read)
+            tf = team_frames.get(str(f), [])
+            f_tracks = [
+                r
+                for r in tracks.get(str(f), [])
+                if not (len(r) > 7 and 0 <= int(r[7]) < len(tf) and tf[int(r[7])] == REF_TEAM)
+            ]
+            ids, crops = self._frame_crops(f, dets.get(str(f), []), f_tracks, done, reads, read)
             if not crops:
                 continue
             t0 = time.perf_counter()
@@ -319,7 +341,7 @@ class TrackNumbers(BaseBackend):
                 if res.probs is not None:
                     prob_rows.append(_probs_vector(res.probs))
             done.update({tid: v for tid, v in zip(ids, confirm.update(ids, values), strict=True) if v is not None})
-        all_ids = {r[0] for f in seq.frames for r in tracks[str(f)]}
+        all_ids = {r[0] for f in seq.frames for r in tracks.get(str(f), [])}
         out: dict[str, Any] = {
             "tracks": {str(tid): done.get(tid) for tid in sorted(all_ids)},
             "log": log,

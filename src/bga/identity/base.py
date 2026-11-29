@@ -133,9 +133,12 @@ def collect_track_evidence(seq: Sequence, upstream: dict[str, dict]) -> tuple[li
 
     for i, entry in enumerate(num_out.get("log") or []):
         f, raw_tid, val = int(entry[0]), int(entry[1]), entry[2]
+        in_raw = (f, raw_tid) in raw_to_det
         di = raw_to_det.get((f, raw_tid), -1)
         ltid = det_to_linked.get((f, di)) if di >= 0 else None
         if ltid is None:
+            if in_raw and di >= 0:
+                continue
             ltid = id_remap.get(raw_tid, raw_tid)
         if ltid not in boxes_by:
             continue
@@ -143,6 +146,8 @@ def collect_track_evidence(seq: Sequence, upstream: dict[str, dict]) -> tuple[li
         if probs_arr is not None:
             probs_by[ltid].append(probs_arr[i])
 
+    for votes in team_votes.values():
+        votes.pop("", None)
     out = [
         TrackEvidence(
             seq=seq.name,
@@ -240,7 +245,11 @@ def roster_logprob_scores(
     if not probs:
         return {}
     cls_idx = {c: i for i, c in enumerate(classes)}
-    cands = sorted(c for c in roster if c in cls_idx) if roster else [c for c in classes if c != UNREADABLE]
+    cands = (
+        sorted(c for c in roster if c != UNREADABLE and c in cls_idx)
+        if roster
+        else [c for c in classes if c != UNREADABLE]
+    )
     if not cands or UNREADABLE not in cls_idx:
         return {}
     idxs = [cls_idx[UNREADABLE], *(cls_idx[c] for c in cands)]
@@ -285,8 +294,8 @@ def number_margins(scores: dict[str, float], against_unreadable: bool = False) -
     items = list(nums.items())
     best1_c, best1_v = max(items, key=lambda kv: kv[1])
     second_v = max((v for c, v in items if c != best1_c), default=None)
-    if against_unreadable and u_score is not None:
-        if u_score >= best1_v:
+    if u_score is not None and (against_unreadable or second_v is None):
+        if against_unreadable and u_score >= best1_v:
             return {c: v - u_score for c, v in items}
         second_v = u_score if second_v is None else max(second_v, u_score)
     out: dict[str, float] = {}

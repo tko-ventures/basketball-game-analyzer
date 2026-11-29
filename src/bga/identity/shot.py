@@ -14,6 +14,7 @@ from bga.identity.base import (
 )
 from bga.registry import register
 from bga.stage import BaseBackend, FrameReader, Sequence
+from bga.team.base import REF_TEAM
 
 
 @register("identity", "consecutive")
@@ -48,7 +49,12 @@ class ConsecutiveIdentity(BaseBackend):
         tracks, _ = collect_track_evidence(seq, upstream)
         rosters = sequence_rosters(seq, use_roster=self.p["roster"])
         confirmed = {
-            t.tid: vote_consecutive(t.reads, rosters.get(t.team, set()), self.p["n_consecutive"]) for t in tracks
+            t.tid: (
+                None
+                if t.team == REF_TEAM
+                else vote_consecutive(t.reads, rosters.get(t.team, set()), self.p["n_consecutive"])
+            )
+            for t in tracks
         }
         if self.p["assign"] == "owner_rule":
             confirmed = assign_owner_rule(tracks, confirmed)
@@ -91,6 +97,9 @@ class RosterLogprobIdentity(BaseBackend):
         rosters = sequence_rosters(seq, use_roster=self.p["roster"])
         confirmed: dict[int, str | None] = {}
         for t in tracks:
+            if t.team == REF_TEAM:
+                confirmed[t.tid] = None
+                continue
             num, _ = vote_roster_logprob(
                 t.probs,
                 rosters.get(t.team, set()),

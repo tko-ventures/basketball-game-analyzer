@@ -31,7 +31,7 @@ import numpy as np
 
 from bga.appearance.base import box_rows
 from bga.numbers.base import confirm_consecutive, roster_numbers
-from bga.positions.bbox_bottom import project
+from bga.positions.base import court_scale, project
 from bga.registry import register
 from bga.stage import BaseBackend, FrameReader, Sequence
 
@@ -51,6 +51,7 @@ class Tracklet:
         tail_m: Court position in metres of its last box, or ``None``.
         rows: Its track rows with their source frames, in order.
         number: Confirmed jersey number, or ``None``.
+        raw_tid: Original tracker id before any split, or ``None``.
 
     """
 
@@ -64,6 +65,7 @@ class Tracklet:
     tail_m: np.ndarray | None = None
     rows: list[tuple[int, list]] = field(default_factory=list)
     number: str | None = None
+    raw_tid: int | None = None
 
 
 def _unit_mean(vectors: list[np.ndarray]) -> np.ndarray | None:
@@ -75,11 +77,12 @@ def _unit_mean(vectors: list[np.ndarray]) -> np.ndarray | None:
     return m / n if n > 0 else None
 
 
-def _court_m(homography: list | None, row: list) -> np.ndarray | None:
-    """Court position in metres of a track row's bottom centre, or ``None`` without a homography."""
+def _court_m(homography: list | None, row: list, scale: float = 0.01) -> np.ndarray | None:
+    """Court position in metres of a track row's bottom centre, or ``None`` without a valid homography."""
     if homography is None:
         return None
-    return project(homography, np.array([[(row[1] + row[3]) / 2, row[4]]]))[0] / 100.0
+    pt = project(homography, np.array([[(row[1] + row[3]) / 2, row[4]]]))[0] * scale
+    return pt if np.all(np.isfinite(pt)) else None
 
 
 #: A track row with its sequence-grid index and source frame: ``(k, frame, row)``.
@@ -109,13 +112,19 @@ def collect_rows(frames: list[int], tracks: dict) -> dict[int, list[Row]]:
 
 
 def _split_slice(c: np.ndarray, lo: int, hi: int, window: int, max_cost: float) -> list[tuple[int, float]]:
-    if hi - lo < 2 * window:
+    if window < 1 or hi - lo < 2 * window:
         return []
     idx = np.arange(lo + window, hi - window + 1)
-    before, after = c[idx] - c[idx - window], c[idx + window] - c[idx]
-    before = before / np.linalg.norm(before, axis=1, keepdims=True).clip(min=1e-9)
-    after = after / np.linalg.norm(after, axis=1, keepdims=True).clip(min=1e-9)
-    d = 1.0 - (before * after).sum(axis=1)
+    before_raw, after_raw = c[idx] - c[idx - window], c[idx + window] - c[idx]
+    bn = np.linalg.norm(before_raw, axis=1)
+    an = np.linalg.norm(after_raw, axis=1)
+    valid = np.isfinite(bn) & np.isfinite(an) & (bn > 1e-9) & (an > 1e-9)
+    if not valid.any():
+        return []
+    before = np.divide(before_raw, bn[:, None], out=np.zeros_like(before_raw), where=valid[:, None])
+    after = np.divide(after_raw, an[:, None], out=np.zeros_like(after_raw), where=valid[:, None])
+    dots = np.sum(before * after, axis=1)
+    d = np.where(valid & np.isfinite(dots), 1.0 - dots, -np.inf)
     best = int(np.argmax(d))
     if d[best] <= max_cost:
         return []
@@ -150,7 +159,7 @@ def split_points(vecs: np.ndarray, window: int, max_cost: float) -> list[tuple[i
 
     """
     n = len(vecs)
-    if n < 2 * window:
+    if window < 1 or n < 2 * window:
         return []
     c = np.cumsum(np.vstack([np.zeros((1, vecs.shape[1])), vecs]), axis=0)
     return _split_slice(c, 0, n, window, max_cost)
@@ -177,8 +186,10 @@ def describe(tid: int, rows: list[Row], upstream: dict, vec_of: dict, ends: int)
 
     """
     teams = (upstream.get("team") or {}).get("frames", {})
-    court = (upstream.get("court") or {}).get("frames", {})
-    votes = Counter(teams[str(f)][r[7]] for _, f, r in rows if r[7] >= 0 and str(f) in teams)
+    court_out = upstream.get("court") or {}
+    court = court_out.get("frames", {})
+    scale = court_scale(court_out)
+    votes = Counter(teams[str(f)][r[7]] for _, f, r in rows if str(f) in teams and 0 <= r[7] < len(teams[str(f)]))
     votes.pop("", None)
     vecs = [vec_of[(f, r[7])] for _, f, r in rows if (f, r[7]) in vec_of]
     (k0, f0, r0), (k1, f1, r1) = rows[0], rows[-1]
@@ -189,8 +200,8 @@ def describe(tid: int, rows: list[Row], upstream: dict, vec_of: dict, ends: int)
         team=votes.most_common(1)[0][0] if votes else "",
         head=_unit_mean(vecs[:ends]),
         tail=_unit_mean(vecs[-ends:]),
-        head_m=_court_m(court.get(str(f0)), r0),
-        tail_m=_court_m(court.get(str(f1)), r1),
+        head_m=_court_m(court.get(str(f0)), r0, scale),
+        tail_m=_court_m(court.get(str(f1)), r1, scale),
         rows=[(f, r) for _, f, r in rows],
     )
 
@@ -362,6 +373,7 @@ def build_tracklets(
                 pid, next_id = next_id, next_id + 1
                 cuts.append([tid, piece[0][1], pid, d])
             t = describe(pid, piece, upstream, vec_of, ends)
+            t.raw_tid = tid
             if rule and rule.rosters is not None:
                 allowed = rule.rosters.get(t.team, set())
                 t.number = roster_number(tid, piece, numbers, allowed, rule.confirm_reads)
@@ -421,7 +433,10 @@ def join_cost(a: Tracklet, b: Tracklet, lp: LinkParams) -> float | None:
     if court and np.linalg.norm(b.head_m - a.tail_m) > lp.max_speed_mps * gap_s + lp.court_slack_m:
         return None
     if a.number and b.number:
-        return 0.0 if a.number == b.number else None
+        if a.number != b.number:
+            return None
+        if a.raw_tid is None or a.raw_tid != b.raw_tid:
+            return 0.0
     cost = 1.0 - float(a.tail @ b.head) if a.tail is not None and b.head is not None else gap_s / lp.max_gap_s
     return cost if cost <= lp.max_cost else None
 
@@ -525,13 +540,19 @@ def chain_ids(links: list[tuple[int, int, float]]) -> dict[int, int]:
     return out
 
 
-def chain_numbers(tracklets: list[Tracklet], ids: dict[int, int], one_owner: bool) -> dict[int, str | None]:
+def chain_numbers(
+    tracklets: list[Tracklet],
+    ids: dict[int, int],
+    one_owner: bool,
+    box_counts: dict[int, int] | None = None,
+) -> dict[int, str | None]:
     """Number of each final track: the number its tracklets carry, kept by one chain per (team, number) if asked.
 
     Args:
         tracklets: The shot's tracklets.
         ids: Tracklet id to chain id (:func:`chain_ids`); tracklets missing from it keep their own id.
         one_owner: Keep a (team, number) only on the chain with the most boxes.
+        box_counts: Optional surviving box counts per final track id (e.g. after ``cap_per_team``).
 
     Returns:
         Final track id to its number or ``None``.
@@ -550,10 +571,11 @@ def chain_numbers(tracklets: list[Tracklet], ids: dict[int, int], one_owner: boo
         out[cid] = out.get(cid) or t.number
         boxes[cid] += len(t.rows)
         team.setdefault(cid, t.team)
+    counts = box_counts if box_counts is not None else boxes
     if one_owner:
         owner: dict[tuple[str, str], int] = {}
-        for cid in sorted(out, key=lambda k: (-boxes[k], k)):
-            if out[cid] and owner.setdefault((team[cid], out[cid]), cid) != cid:
+        for cid in sorted(out, key=lambda k: (-counts.get(k, 0), k)):
+            if out[cid] and team[cid] and owner.setdefault((team[cid], out[cid]), cid) != cid:
                 out[cid] = None
     return out
 
@@ -654,6 +676,7 @@ class GreedyLink(BaseBackend):
             for f in seq.frames
         }
         dropped = 0
+        surviving: Counter[int] | None = None
         if self.p["max_per_team"]:
             final = {t.tid: ids.get(t.tid, t.tid) for t in tracklets}
             team = {final[t.tid]: t.team for t in tracklets}
@@ -661,11 +684,13 @@ class GreedyLink(BaseBackend):
             for t in tracklets:
                 size[final[t.tid]] += len(t.rows)
             dropped = cap_per_team(frames, team, size, self.p["max_per_team"])
+            surviving = Counter(int(r[0]) for rows in frames.values() for r in rows)
+        num_map = chain_numbers(tracklets, ids, self.p["one_owner"], box_counts=surviving)
         return {
             "frames": frames,
             "dropped_over_cap": dropped,
             "splits": cuts,
             "links": [[a, b, c, round((by_id[b].first - by_id[a].last) * lp.step_s, 2)] for a, b, c in links],
             "ids": {str(k): v for k, v in ids.items()},
-            "numbers": {str(k): v for k, v in chain_numbers(tracklets, ids, self.p["one_owner"]).items()},
+            "numbers": {str(k): v for k, v in num_map.items()},
         }

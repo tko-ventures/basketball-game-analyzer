@@ -54,34 +54,84 @@ def court_scale(court_out: dict[str, Any]) -> float:
     return 1.0 if court_out.get("units") == "m" else 0.01
 
 
-def project(homography: list[list[float]] | np.ndarray, pts: np.ndarray, *, min_w: float = MIN_W) -> np.ndarray:
+def _coerce_points(pts: np.ndarray) -> np.ndarray:
+    """Validate and reshape ``pts`` to a ``(N, 2)`` float64 array."""
+    arr = np.asarray(pts, dtype=np.float64)
+    if arr.size == 0:
+        if arr.ndim not in (1, 2) or (arr.ndim == 2 and arr.shape[1] != 2):
+            raise ValueError(f"pts must have shape (N, 2), got {arr.shape}")
+        return np.empty((0, 2), dtype=np.float64)
+    if arr.ndim == 1:
+        if arr.shape != (2,):
+            raise ValueError(f"1D pts must have shape (2,), got {arr.shape}")
+        return arr.reshape(1, 2)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        raise ValueError(f"pts must have shape (N, 2), got {arr.shape}")
+    return arr
+
+
+def _normalize_homography(hom: np.ndarray, floor_px: tuple[float, float]) -> np.ndarray | None:
+    """Scale-and-sign normalize ``hom`` so ``w(floor_px) == +1`` (or unit row-3 norm on horizon)."""
+    if hom.shape != (3, 3):
+        raise ValueError(f"homography must have shape (3, 3), got {hom.shape}")
+    if not np.all(np.isfinite(hom)):
+        return None
+    w_floor = float(hom[2, 0] * floor_px[0] + hom[2, 1] * floor_px[1] + hom[2, 2])
+    denom = w_floor if w_floor != 0.0 else float(np.linalg.norm(hom[2]))
+    if denom == 0.0 or not np.isfinite(denom):
+        return None
+    hom_s = hom / denom
+    return hom_s if np.all(np.isfinite(hom_s)) else None
+
+
+def project(
+    homography: list[list[float]] | np.ndarray,
+    pts: np.ndarray,
+    *,
+    min_w: float = MIN_W,
+    floor_px: tuple[float, float] = (960.0, 648.0),
+) -> np.ndarray:
     """Map ``(N, 2)`` image points through a 3x3 homography, returning ``NaN`` on ``w <= min_w`` singularities.
+
+    Normalises ``homography`` at ``floor_px`` so floor points in front of the camera always carry ``w > 0`` and the
+    output is invariant to nonzero projective scaling (including sign flips from ``h33 = 1`` normalisation).
 
     Args:
         homography: 3x3 matrix mapping image pixels to court coordinates.
         pts: ``(N, 2)`` array of image points.
         min_w: Minimum positive homogeneous denominator ``w`` accepted; points on or behind the camera horizon
             (``w <= min_w`` or non-finite) yield ``[nan, nan]`` instead of ``Inf`` or sign-flipped coordinates.
+        floor_px: Image point guaranteed to lie on the floor in front of the camera, used to fix the projective sign.
 
     Returns:
         ``(N, 2)`` array of projected points in the homography's target units, with ``NaN`` for singular points.
 
     Examples:
-        >>> project([[2, 0, 10], [0, 2, 20], [0, 0, 1]], np.array([[1.0, 2.0]])).tolist()
+        >>> h = [[2, 0, 10], [0, 2, 20], [0, 0, 1]]
+        >>> project(h, np.array([[1.0, 2.0]])).tolist()
         [[12.0, 24.0]]
+        >>> bool(np.allclose(project(h, np.array([[1.0, 2.0]])), project(-np.asarray(h), np.array([[1.0, 2.0]]))))
+        True
         >>> bool(np.all(np.isnan(project([[1, 0, 0], [0, 1, 0], [0, 0, 0]], np.array([[1.0, 2.0]])))))
         True
 
     """
-    arr = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+    arr = _coerce_points(pts)
     if len(arr) == 0:
-        return np.empty((0, 2), dtype=np.float64)
-    p = np.c_[arr, np.ones(len(arr), dtype=np.float64)] @ np.asarray(homography, dtype=np.float64).T
-    w = p[:, 2:3]
+        return arr
     out = np.full((len(arr), 2), np.nan, dtype=np.float64)
+    hom_s = _normalize_homography(np.asarray(homography, dtype=np.float64), floor_px)
+    if hom_s is None:
+        return out
+    with np.errstate(all="ignore"):
+        p = np.c_[arr, np.ones(len(arr), dtype=np.float64)] @ hom_s.T
+    w = p[:, 2:3]
     ok = np.isfinite(w[:, 0]) & (w[:, 0] > min_w) & np.all(np.isfinite(p[:, :2]), axis=1)
     if np.any(ok):
-        out[ok] = p[ok, :2] / w[ok]
+        with np.errstate(all="ignore"):
+            q = p[ok, :2] / w[ok]
+        q[~np.all(np.isfinite(q), axis=1)] = np.nan
+        out[ok] = q
     return out
 
 

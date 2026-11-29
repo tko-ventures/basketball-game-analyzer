@@ -132,9 +132,15 @@ class GameIdentity(BaseBackend):
         """
         all_tracks: list[TrackEvidence] = []
         classes: tuple[str, ...] = NUMBER_CLASSES
+        custom_classes = False
         out: dict[str, dict[str, Any]] = {}
         for seq in seqs:
-            evs, classes = collect_track_evidence(seq, upstreams[seq.name])
+            evs, seq_classes = collect_track_evidence(seq, upstreams[seq.name])
+            if not custom_classes and (
+                (upstreams[seq.name].get("numbers") or {}).get("classes") or seq_classes != NUMBER_CLASSES
+            ):
+                classes = seq_classes
+                custom_classes = True
             all_tracks.extend(evs)
             out[seq.name] = {
                 "numbers": {str(t.tid): None for t in evs},
