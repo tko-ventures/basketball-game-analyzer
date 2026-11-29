@@ -567,3 +567,25 @@ class TestSetupGithubAppManifest:
         updated = json.loads(id_file.read_text(encoding="utf-8"))
         assert updated["bot_slug"] == "tko-agent"
         assert updated["bot_user_id"] == 989898
+
+    @pytest.mark.parametrize(
+        "raw_cache",
+        [
+            pytest.param("[]", id="non-dict"),
+            pytest.param(
+                '{"app_id":"4242","installation_id":"777","token":"tok","expires_at":NaN}',
+                id="nan-exp",
+            ),
+        ],
+    )
+    def test_corrupt_or_nan_token_cache_ignored_safely(self, tmp_path: Path, raw_cache: str):
+        cache_path = tmp_path / "cache.json"
+        cache_path.write_text(raw_cache, encoding="utf-8")
+        assert agent_identity._read_cached_token(cache_path, "4242", "777", 1000.0) is None
+
+    def test_load_app_credentials_rejects_non_numeric_installation_id(
+        self, configured_app_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("BGA_GITHUB_INSTALLATION_ID", "../evil")
+        with pytest.raises(RuntimeError, match="Invalid BGA_GITHUB_INSTALLATION_ID"):
+            agent_identity.load_app_credentials()

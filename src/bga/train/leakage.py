@@ -10,6 +10,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def _gold_games(gold_json: Path) -> list[dict]:
+    return json.loads(gold_json.read_text())["games"]
+
+
+def _ids_from_games(games: list[dict]) -> set[str]:
+    ids: set[str] = set()
+    for g in games:
+        parts = g.get("clip", "").split("_")
+        fallback = parts[1] if len(parts) > 1 else ""
+        gid = str(g.get("youtube_id") or fallback).strip()
+        if gid:
+            ids.add(gid)
+        ids.update(str(s).strip() for s in g.get("same_game_ids", []) if str(s).strip())
+    return ids
+
+
+def _resolved_variants(clip: str) -> tuple[str, ...]:
+    path = Path(clip)
+    try:
+        if path.exists() or path.is_symlink():
+            return (clip, str(path.resolve()))
+    except OSError:
+        pass
+    return (clip,)
+
+
 def gold_clips(gold_json: Path = ROOT / "data/labels/gold.json") -> set[str]:
     """List the label stems of every gold game, held out or not.
 
@@ -24,7 +50,7 @@ def gold_clips(gold_json: Path = ROOT / "data/labels/gold.json") -> set[str]:
         True
 
     """
-    return {g["clip"] for g in json.loads(gold_json.read_text())["games"]}
+    return {g["clip"] for g in _gold_games(gold_json)}
 
 
 def gold_ids(gold_json: Path = ROOT / "data/labels/gold.json") -> set[str]:
@@ -46,20 +72,18 @@ def gold_ids(gold_json: Path = ROOT / "data/labels/gold.json") -> set[str]:
         True
 
     """
-    ids = set()
-    for g in json.loads(gold_json.read_text())["games"]:
-        ids.add(g.get("youtube_id") or g["clip"].split("_")[1])
-        ids.update(g.get("same_game_ids", []))
-    return ids
+    return _ids_from_games(_gold_games(gold_json))
 
 
-def assert_no_gold(clips: Iterable[str]) -> None:
-    """Raise if any clip (label stem, or a path or name containing one) belongs to a gold game.
+def assert_no_gold(clips: Iterable[str], gold_json: Path = ROOT / "data/labels/gold.json") -> None:
+    """Raise if any clip (label stem, symlink, or path or name containing one) belongs to a gold game.
 
-    A clip matches on its file stem being a gold label stem, or on containing a gold YouTube id anywhere.
+    A clip matches case-insensitively on its path/name/stem (both raw and symlink-resolved) matching a gold label stem,
+    or on containing a gold YouTube id anywhere.
 
     Args:
         clips: label stems, video paths or file names.
+        gold_json: optional path to the gold-set index.
 
     Raises:
         ValueError: listing the gold clips found, sorted.
@@ -72,8 +96,20 @@ def assert_no_gold(clips: Iterable[str]) -> None:
         ValueError: gold clips in a training manifest: ['data/clips/20250213_4XMD9FWmQws_...']
 
     """
-    gold, ids = gold_clips(), gold_ids()
-    bad = sorted({c for c in clips if Path(c).stem in gold or any(i in c for i in ids)})
+    games = _gold_games(gold_json)
+    gold_cf = {g["clip"].casefold() for g in games}
+    ids_cf = {gid.casefold() for gid in _ids_from_games(games)}
+    bad = sorted({
+        c
+        for c in clips
+        if any(
+            v.casefold() in gold_cf
+            or Path(v).name.casefold() in gold_cf
+            or Path(v).stem.casefold() in gold_cf
+            or any(gid in v.casefold() for gid in ids_cf)
+            for v in _resolved_variants(c)
+        )
+    })
     if bad:
         raise ValueError(f"gold clips in a training manifest: {bad}")
 
@@ -81,8 +117,8 @@ def assert_no_gold(clips: Iterable[str]) -> None:
 def manifest_clips(manifest: dict) -> set[str]:
     """Collect every clip a training manifest draws on, so gold clips can be refused.
 
-    Frame clips and videos, keyframe clips, and the clips and videos of appearance identities, number-crop tracklets
-    and their strays.
+    Frame clips and videos, keyframe clips and videos, and the clips and videos of appearance identities,
+    number-crop tracklets and their strays.
 
     Args:
         manifest: a parsed training manifest (``frames``, ``keyframes``, ``identities`` or ``tracklets`` lists, and
@@ -93,16 +129,21 @@ def manifest_clips(manifest: dict) -> set[str]:
 
     Examples:
         >>> frames = [{"clip": "a", "video": "data/clips/a.mp4"}, {"clip": "b"}]
-        >>> manifest = {"frames": frames, "keyframes": [{"clip": "c"}]}
+        >>> manifest = {"frames": frames, "keyframes": [{"clip": "c", "video": "v_c.mp4"}]}
         >>> sorted(manifest_clips(manifest))
-        ['a', 'b', 'c', 'data/clips/a.mp4']
+        ['a', 'b', 'c', 'data/clips/a.mp4', 'v_c.mp4']
         >>> sorted(manifest_clips({"tracklets": [{"clip": "d", "video": "v.mp4"}], "strays": {"s": {"clip": "e"}}}))
         ['d', 'e', 'v.mp4']
 
     """
-    clips = {f["clip"] for f in manifest.get("frames", [])}
-    clips |= {f.get("video", "") for f in manifest.get("frames", [])}
-    clips |= {k["clip"] for k in manifest.get("keyframes", [])}
-    for rec in [*manifest.get("identities", []), *manifest.get("tracklets", []), *manifest.get("strays", {}).values()]:
+    records = [
+        *manifest.get("frames", []),
+        *manifest.get("keyframes", []),
+        *manifest.get("identities", []),
+        *manifest.get("tracklets", []),
+        *manifest.get("strays", {}).values(),
+    ]
+    clips: set[str] = set()
+    for rec in records:
         clips |= {rec.get("clip", ""), rec.get("video", "")}
     return {c for c in clips if c}

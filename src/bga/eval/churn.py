@@ -109,27 +109,3 @@ def compute_churn(
         "short_lived_threshold_frames": t,
         "frame_count": n,
     }
-
-
-def format_churn(c: dict) -> str:
-    """Format a :func:`compute_churn` result as one log line.
-
-    Args:
-        c: The dict returned by :func:`compute_churn`.
-
-    Returns:
-        A single line with every churn metric.
-
-    Examples:
-        >>> format_churn(compute_churn([[1], [1], [2]], short_lived_frames=2))
-        'churn unique=2 setΔ=1 setΔ_rate=0.5000 short_lived=1/2(0.500) mean_surv=1.5 med_surv=1.5 T=2 frames=3'
-
-    """
-    return (
-        f"churn unique={c['unique_track_ids']} setΔ={c['id_set_change_events']} "
-        f"setΔ_rate={c['id_set_delta_rate']:.4f} "
-        f"short_lived={c['short_lived_id_count']}/{c['unique_track_ids']}"
-        f"({c['short_lived_id_fraction']:.3f}) "
-        f"mean_surv={c['mean_track_survival_frames']:.1f} med_surv={c['median_track_survival_frames']:.1f} "
-        f"T={c['short_lived_threshold_frames']} frames={c['frame_count']}"
-    )

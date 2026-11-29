@@ -133,9 +133,12 @@ def collect_track_evidence(seq: Sequence, upstream: dict[str, dict]) -> tuple[li
 
     for i, entry in enumerate(num_out.get("log") or []):
         f, raw_tid, val = int(entry[0]), int(entry[1]), entry[2]
+        in_raw = (f, raw_tid) in raw_to_det
         di = raw_to_det.get((f, raw_tid), -1)
         ltid = det_to_linked.get((f, di)) if di >= 0 else None
         if ltid is None:
+            if in_raw and di >= 0:
+                continue
             ltid = id_remap.get(raw_tid, raw_tid)
         if ltid not in boxes_by:
             continue
@@ -143,6 +146,8 @@ def collect_track_evidence(seq: Sequence, upstream: dict[str, dict]) -> tuple[li
         if probs_arr is not None:
             probs_by[ltid].append(probs_arr[i])
 
+    for votes in team_votes.values():
+        votes.pop("", None)
     out = [
         TrackEvidence(
             seq=seq.name,
@@ -240,7 +245,11 @@ def roster_logprob_scores(
     if not probs:
         return {}
     cls_idx = {c: i for i, c in enumerate(classes)}
-    cands = sorted(c for c in roster if c in cls_idx) if roster else [c for c in classes if c != UNREADABLE]
+    cands = (
+        sorted(c for c in roster if c != UNREADABLE and c in cls_idx)
+        if roster
+        else [c for c in classes if c != UNREADABLE]
+    )
     if not cands or UNREADABLE not in cls_idx:
         return {}
     idxs = [cls_idx[UNREADABLE], *(cls_idx[c] for c in cands)]
@@ -279,13 +288,20 @@ def number_margins(scores: dict[str, float], against_unreadable: bool = False) -
     if not scores:
         return {}
     nums = {c: v for c, v in scores.items() if c != UNREADABLE}
+    if not nums:
+        return {}
     u_score = scores.get(UNREADABLE)
+    items = list(nums.items())
+    best1_c, best1_v = max(items, key=lambda kv: kv[1])
+    second_v = max((v for c, v in items if c != best1_c), default=None)
+    if u_score is not None and (against_unreadable or second_v is None):
+        if against_unreadable and u_score >= best1_v:
+            return {c: v - u_score for c, v in items}
+        second_v = u_score if second_v is None else max(second_v, u_score)
     out: dict[str, float] = {}
-    for c, v in nums.items():
-        others = [ov for oc, ov in nums.items() if oc != c]
-        if against_unreadable and u_score is not None:
-            others.append(u_score)
-        out[c] = v - (max(others) if others else 0.0)
+    for c, v in items:
+        comp = second_v if c == best1_c else best1_v
+        out[c] = v - (comp if comp is not None else 0.0)
     return out
 
 
@@ -421,11 +437,17 @@ def assign_rows_lsa(
 def _covisible_components(tracks: Seq[TrackEvidence]) -> list[list[TrackEvidence]]:
     """Partition tracks into connected components of frame co-visibility."""
     adj: dict[int, set[int]] = {t.tid: set() for t in tracks}
-    for i, a in enumerate(tracks):
-        for b in tracks[i + 1 :]:
-            if a.frames & b.frames:
-                adj[a.tid].add(b.tid)
-                adj[b.tid].add(a.tid)
+    by_frame: dict[int, list[int]] = defaultdict(list)
+    for t in tracks:
+        for f in t.frames:
+            by_frame[f].append(t.tid)
+    for group in by_frame.values():
+        if len(group) < 2:
+            continue
+        for idx, tid_a in enumerate(group):
+            adj[tid_a].update(group[idx + 1 :])
+            for tid_b in group[idx + 1 :]:
+                adj[tid_b].add(tid_a)
     by_id = {t.tid: t for t in tracks}
     seen: set[int] = set()
     comps: list[list[TrackEvidence]] = []
@@ -507,15 +529,198 @@ def _covisible(tracks: Seq[TrackEvidence]) -> np.ndarray:
     """Whether two tracks share a frame of the same shot (never joined)."""
     n = len(tracks)
     out = np.zeros((n, n), dtype=bool)
-    by_seq: dict[str, list[int]] = defaultdict(list)
+    by_key: dict[tuple[str, int], list[int]] = defaultdict(list)
     for i, t in enumerate(tracks):
-        by_seq[t.seq].append(i)
-    for members in by_seq.values():
+        for f in t.frames:
+            by_key[(t.seq, f)].append(i)
+    for members in by_key.values():
+        if len(members) < 2:
+            continue
         for x, i in enumerate(members):
             for j in members[x + 1 :]:
-                if tracks[i].frames & tracks[j].frames:
-                    out[i, j] = out[j, i] = True
+                out[i, j] = out[j, i] = True
     return out
+
+
+def _record_split_pairs(
+    tracks: Seq[TrackEvidence],
+    confirmed: Seq[str | None],
+    first_confirmed: np.ndarray,
+    pairs: list[tuple[int, int, float]],
+    seen_splits: set[tuple[tuple[str, int], ...]],
+    splits: list[dict[str, Any]],
+) -> None:
+    for i, j, dist_val in pairs:
+        pair = (int(first_confirmed[i]), int(first_confirmed[j]))
+        key = tuple(sorted((tracks[k].seq, tracks[k].tid) for k in pair))
+        if key not in seen_splits:
+            seen_splits.add(key)
+            nums = sorted({confirmed[k] for k in pair if confirmed[k]})
+            splits.append({
+                "kind": "cluster_split_conflict",
+                "dist": round(float(dist_val), 4),
+                "numbers": nums,
+                "tracks": [list(k) for k in key],
+            })
+
+
+def _row_best_partner(
+    i: int,
+    d_row: np.ndarray,
+    alive: np.ndarray,
+    blocked_row: np.ndarray,
+    number: np.ndarray,
+    max_dist: float,
+) -> tuple[float, int]:
+    """Return ``(best_dist, best_col)`` among columns ``j > i`` allowed to merge with ``i``."""
+    ok = alive[i + 1 :] & ~blocked_row[i + 1 :] & (d_row[i + 1 :] <= max_dist)
+    if number[i] >= 0:
+        num_tail = number[i + 1 :]
+        ok &= (num_tail < 0) | (num_tail == number[i])
+    if not ok.any():
+        return np.inf, -1
+    sub = np.where(ok, d_row[i + 1 :], np.inf)
+    rel_j = int(np.argmin(sub))
+    return float(sub[rel_j]), i + 1 + rel_j
+
+
+@dataclass(slots=True)
+class _ClusterState:
+    """Mutable working arrays for incremental ``O(N^2)`` track clustering."""
+
+    tracks: Seq[TrackEvidence]
+    confirmed: Seq[str | None]
+    max_dist: float
+    linkage: str
+    members: list[list[int]]
+    total: np.ndarray
+    count: np.ndarray
+    peak: np.ndarray
+    blocked: np.ndarray
+    d_mat: np.ndarray
+    number: np.ndarray
+    first_confirmed: np.ndarray
+    alive: np.ndarray
+    best_d: np.ndarray
+    best_j: np.ndarray
+    seen_splits: set[tuple[tuple[str, int], ...]]
+    splits: list[dict[str, Any]]
+
+
+def _init_cluster_state(
+    tracks: Seq[TrackEvidence],
+    confirmed: Seq[str | None],
+    max_dist: float,
+    linkage: str,
+) -> _ClusterState:
+    """Initialize pairwise cluster tables, initial split conflicts, and cached row partners."""
+    n = len(tracks)
+    dist, count, peak = _pair_distance_stats([t.embedding for t in tracks])
+    total = dist * count
+    blocked = _covisible(tracks)
+    codes = {num: k for k, num in enumerate(sorted({c for c in confirmed if c is not None}))}
+    number = np.array([codes[c] if c is not None else -1 for c in confirmed])
+    first_confirmed = np.where(number >= 0, np.arange(n), -1)
+    alive = np.ones(n, dtype=bool)
+    safe_count = np.where(count > 0, count, 1)
+    d_mat = np.where(count > 0, peak if linkage == "complete" else total / safe_count, np.inf)
+    seen_splits: set[tuple[tuple[str, int], ...]] = set()
+    splits: list[dict[str, Any]] = []
+    upper = np.triu(np.ones((n, n), dtype=bool), k=1)
+    conflict0 = (
+        upper
+        & (d_mat <= max_dist)
+        & ~blocked
+        & (number[:, None] >= 0)
+        & (number[None, :] >= 0)
+        & (number[:, None] != number[None, :])
+    )
+    ri0, ci0 = np.nonzero(conflict0)
+    if len(ri0):
+        _record_split_pairs(
+            tracks,
+            confirmed,
+            first_confirmed,
+            [(int(i), int(j), float(d_mat[i, j])) for i, j in zip(ri0, ci0, strict=True)],
+            seen_splits,
+            splits,
+        )
+    best_d = np.full(n, np.inf, dtype=np.float64)
+    best_j = np.full(n, -1, dtype=np.int64)
+    for i in range(n - 1):
+        best_d[i], best_j[i] = _row_best_partner(i, d_mat[i], alive, blocked[i], number, max_dist)
+    return _ClusterState(
+        tracks=tracks,
+        confirmed=confirmed,
+        max_dist=max_dist,
+        linkage=linkage,
+        members=[[i] for i in range(n)],
+        total=total,
+        count=count,
+        peak=peak,
+        blocked=blocked,
+        d_mat=d_mat,
+        number=number,
+        first_confirmed=first_confirmed,
+        alive=alive,
+        best_d=best_d,
+        best_j=best_j,
+        seen_splits=seen_splits,
+        splits=splits,
+    )
+
+
+def _merge_cluster_pair(state: _ClusterState, a: int, b: int) -> None:
+    """Merge cluster ``b`` into earlier cluster ``a`` and update affected row best partners."""
+    dirty = np.flatnonzero(state.alive[:b] & ((state.best_j[:b] == a) | (state.best_j[:b] == b)))
+    state.members[a] = state.members[a] + state.members[b]
+    state.alive[b] = False
+    state.best_d[b] = np.inf
+    state.best_j[b] = -1
+    state.total[a, :] += state.total[b, :]
+    state.total[:, a] = state.total[a, :]
+    state.count[a, :] += state.count[b, :]
+    state.count[:, a] = state.count[a, :]
+    state.blocked[a, :] |= state.blocked[b, :]
+    state.blocked[:, a] = state.blocked[a, :]
+    if state.linkage == "complete":
+        state.peak[a, :] = np.maximum(state.peak[a, :], state.peak[b, :])
+        state.peak[:, a] = state.peak[a, :]
+        new_row = np.where(state.count[a] > 0, state.peak[a], np.inf)
+    else:
+        sc_a = np.where(state.count[a] > 0, state.count[a], 1)
+        new_row = np.where(state.count[a] > 0, state.total[a] / sc_a, np.inf)
+    state.d_mat[a, :] = new_row
+    state.d_mat[:, a] = new_row
+    if state.number[a] < 0 and state.number[b] >= 0:
+        state.number[a] = state.number[b]
+        state.first_confirmed[a] = state.first_confirmed[b]
+    if state.number[a] >= 0:
+        cmask = (
+            state.alive
+            & ~state.blocked[a]
+            & (state.d_mat[a] <= state.max_dist)
+            & (state.number >= 0)
+            & (state.number != state.number[a])
+        )
+        cmask[a] = False
+        if cmask.any():
+            c_pairs = [(min(a, int(x)), max(a, int(x)), float(state.d_mat[a, x])) for x in np.flatnonzero(cmask)]
+            _record_split_pairs(
+                state.tracks, state.confirmed, state.first_confirmed, c_pairs, state.seen_splits, state.splits
+            )
+    if a > 0:
+        ok_a = state.alive[:a] & ~state.blocked[:a, a] & (state.d_mat[:a, a] <= state.max_dist)
+        if state.number[a] >= 0:
+            ok_a &= (state.number[:a] < 0) | (state.number[:a] == state.number[a])
+        col_d = state.d_mat[:a, a]
+        better = ok_a & ((col_d < state.best_d[:a]) | ((col_d == state.best_d[:a]) & (a < state.best_j[:a])))
+        state.best_d[:a] = np.where(better, col_d, state.best_d[:a])
+        state.best_j[:a] = np.where(better, a, state.best_j[:a])
+    for i in dirty.tolist():
+        state.best_d[i], state.best_j[i] = _row_best_partner(
+            i, state.d_mat[i], state.alive, state.blocked[i], state.number, state.max_dist
+        )
 
 
 def cluster_team_tracks(
@@ -533,9 +738,8 @@ def cluster_team_tracks(
     A blocked merge within ``max_dist`` is logged once per pair of clashing confirmed tracks (each cluster's first
     confirmed member), however often the clusters around them grow.
 
-    Each step merges the closest allowed pair (the first in cluster order on a tie) into the earlier cluster. The
-    cluster distances are kept as matrices updated on each merge (sums and counts of the pairwise distances for
-    average linkage, maxima for complete), so a full game's thousands of tracks cluster in seconds.
+    Each step merges the closest allowed pair (the first in cluster order on a tie) into the earlier cluster using
+    incremental row-wise updates and cached per-row best partners in ``O(N^2)`` time.
 
     Args:
         tracks: One team's tracks across all shots of one game.
@@ -557,51 +761,12 @@ def cluster_team_tracks(
 
     """
     n = len(tracks)
-    members = [[i] for i in range(n)]
-    splits: list[dict[str, Any]] = []
     if n < 2:
-        return members, splits
-    dist, count, peak = _pair_distance_stats([t.embedding for t in tracks])
-    total = dist * count
-    blocked = _covisible(tracks)
-    codes = {num: k for k, num in enumerate(sorted({c for c in confirmed if c is not None}))}
-    number = np.array([codes[c] if c is not None else -1 for c in confirmed])
-    first_confirmed = np.where(number >= 0, np.arange(n), -1)
-    alive = np.ones(n, dtype=bool)
-    upper = np.triu(np.ones((n, n), dtype=bool), k=1)
-    seen_splits: set[tuple[tuple[str, int], ...]] = set()
+        return [[i] for i in range(n)], []
+    state = _init_cluster_state(tracks, confirmed, max_dist, linkage)
     while True:
-        with np.errstate(invalid="ignore", divide="ignore"):
-            d = peak if linkage == "complete" else total / count
-        near = upper & alive[:, None] & alive[None, :] & (count > 0) & (d <= max_dist) & ~blocked
-        conflict = (number[:, None] >= 0) & (number[None, :] >= 0) & (number[:, None] != number[None, :])
-        for a, b in zip(*np.nonzero(near & conflict), strict=True):
-            pair = (first_confirmed[a], first_confirmed[b])
-            key = tuple(sorted((tracks[i].seq, tracks[i].tid) for i in pair))
-            if key not in seen_splits:
-                seen_splits.add(key)
-                nums = sorted({confirmed[i] for i in pair if confirmed[i]})
-                splits.append({
-                    "kind": "cluster_split_conflict",
-                    "dist": round(float(d[a, b]), 4),
-                    "numbers": nums,
-                    "tracks": [list(k) for k in key],
-                })
-        allowed = near & ~conflict
-        if not allowed.any():
+        a = int(np.argmin(state.best_d))
+        if not np.isfinite(state.best_d[a]):
             break
-        a, b = np.unravel_index(int(np.argmin(np.where(allowed, d, np.inf))), d.shape)
-        members[a] = members[a] + members[b]
-        alive[b] = False
-        total[a, :] += total[b, :]
-        total[:, a] = total[a, :]
-        count[a, :] += count[b, :]
-        count[:, a] = count[a, :]
-        peak[a, :] = np.maximum(peak[a, :], peak[b, :])
-        peak[:, a] = peak[a, :]
-        blocked[a, :] |= blocked[b, :]
-        blocked[:, a] = blocked[a, :]
-        if number[a] < 0:
-            number[a] = number[b]
-            first_confirmed[a] = first_confirmed[b]
-    return [members[i] for i in np.flatnonzero(alive)], splits
+        _merge_cluster_pair(state, a, int(state.best_j[a]))
+    return [state.members[i] for i in np.flatnonzero(state.alive)], state.splits

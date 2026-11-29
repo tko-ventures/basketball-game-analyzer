@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import math
 import os
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -114,7 +116,15 @@ def load_repo_identity(repo_root: Path | None = None) -> RepoIdentityConfig:
         )
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw_user_id = raw.get("bot_user_id")
-    bot_user_id = int(raw_user_id) if raw_user_id is not None else None
+    if raw_user_id is None or raw_user_id == "":
+        bot_user_id = None
+    elif isinstance(raw_user_id, bool) or not isinstance(raw_user_id, (int, str)):
+        raise RuntimeError(f"Invalid bot_user_id in {path}: {raw_user_id!r}")
+    else:
+        try:
+            bot_user_id = int(raw_user_id)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid bot_user_id in {path}: {raw_user_id!r}") from exc
     emails = tuple(str(item).strip().lower() for item in raw.get("human_emails", []) if str(item).strip())
     return RepoIdentityConfig(
         org=str(raw.get("org", "tko-ventures")),
@@ -213,6 +223,8 @@ def load_app_credentials(
             f"Missing GitHub App configuration ({', '.join(missing)}) in {resolved_env_file}. "
             "Run `uv run scripts/setup_github_app.py` first."
         )
+    if not installation_id.isdigit():
+        raise RuntimeError(f"Invalid BGA_GITHUB_INSTALLATION_ID: {installation_id!r}")
     if not pem_path.is_file():
         raise RuntimeError(
             f"GitHub App private key not found at {pem_path}. Run `uv run scripts/setup_github_app.py` first."
@@ -265,13 +277,14 @@ def format_agent_label(explicit: str | None = None, environ: Mapping[str, str] |
 def write_secret_file(path: Path, content: str) -> None:
     """Write ``content`` atomically with ``0600`` permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    path.parent.chmod(0o700)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
-        tmp_path.chmod(0o600)
-        tmp_path.replace(path)
+        os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -357,15 +370,20 @@ def _read_cached_token(cache_path: Path, app_id: str, installation_id: str, now_
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if str(cached.get("app_id", "")) != app_id or str(cached.get("installation_id", "")) != installation_id:
+    if not isinstance(cached, dict):
         return None
     token_val = str(cached.get("token", "")).strip()
     expires_at = cached.get("expires_at")
-    if not token_val or not isinstance(expires_at, (int, float)):
-        return None
-    if float(expires_at) - now_ts < TOKEN_MIN_REMAINING_S:
-        return None
-    return TokenCacheEntry(token=token_val, expires_at=float(expires_at))
+    valid = (
+        str(cached.get("app_id", "")) == app_id
+        and str(cached.get("installation_id", "")) == installation_id
+        and bool(token_val)
+        and not isinstance(expires_at, bool)
+        and isinstance(expires_at, (int, float))
+        and math.isfinite(float(expires_at))
+        and float(expires_at) - now_ts >= TOKEN_MIN_REMAINING_S
+    )
+    return TokenCacheEntry(token=token_val, expires_at=float(expires_at)) if valid else None
 
 
 def mint_installation_token(

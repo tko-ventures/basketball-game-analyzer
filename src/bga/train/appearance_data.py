@@ -21,7 +21,7 @@ import cv2
 
 from bga.stage import FrameReader
 from bga.train.config import ROOT, ManifestSource, TrainConfig, file_sha256
-from bga.train.leakage import assert_no_gold
+from bga.train.leakage import assert_no_gold, manifest_clips
 
 #: Splits written, with the identity folders under each.
 SPLITS = ("train", "valid")
@@ -68,8 +68,9 @@ def kept_identities(src: ManifestSource, min_team_share: float | None = None) ->
     path = ROOT / src.path
     if file_sha256(path) != src.sha256:
         raise ValueError(f"{src.path}: sha256 differs from the config; rebuild the config or the manifest")
-    ids = json.loads(path.read_text())["identities"]
-    assert_no_gold({i["clip"] for i in ids})
+    manifest = json.loads(path.read_text())
+    assert_no_gold(manifest_clips(manifest))
+    ids = manifest["identities"]
     floor = min_team_share or 0.0
     return [i for i in ids if not i.get("dropped") and i.get("team_share", 1.0) >= floor]
 

@@ -19,6 +19,9 @@ PROTECTED_EXACT = frozenset({
     ".gitleaks.toml",
     "pyproject.toml",
     "AGENTS.md",
+    "docs/architecture.md",
+    "docs/architecture-c4-view.md",
+    "tests/test_pr_oversight.py",
     "tests/test_security_policy.py",
     "scripts/agent_gh.py",
     "scripts/agent_git.py",
@@ -29,7 +32,7 @@ PROTECTED_EXACT = frozenset({
     "scripts/security_digest.py",
     "scripts/setup_github_app.py",
 })
-PROTECTED_PREFIXES = (".github/",)
+PROTECTED_PREFIXES = (".github/", "docs/adr/", "configs/", "data/")
 DEPENDENCY_EXACT = frozenset({
     "pyproject.toml",
     "uv.lock",
@@ -38,6 +41,7 @@ DEPENDENCY_EXACT = frozenset({
 DEPENDENCY_PREFIXES = ("src/bga/remote/",)
 CODE_CONFIG_SUFFIXES = frozenset({
     ".py",
+    ".pyi",
     ".sh",
     ".bash",
     ".yml",
@@ -56,18 +60,30 @@ SUPPRESSION_SELF_EXEMPT_FILES = frozenset({
 })
 
 NOQA_RE = re.compile(r"#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa(?:\s*:\s*([^#]+)|\b(?![\w:]))", re.IGNORECASE)
+RUFF_DISABLE_RE = re.compile(r"#\s*ruff\s*:\s*disable\[([^\]]+)\]", re.IGNORECASE)
 SEC_CODE_RE = re.compile(r"\bS\d+\b")
 PAREN_REASON_RE = re.compile(r"\(([^)]+)\)")
 OTHER_SUPPRESSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("nosec", re.compile(r"#\s*nosec\b", re.IGNORECASE)),
-    ("nosemgrep", re.compile(r"#\s*nosemgrep\b", re.IGNORECASE)),
+    ("nosemgrep", re.compile(r"(?:#|//|<!--)\s*nosemgrep\b", re.IGNORECASE)),
     ("gitleaks:allow", re.compile(r"gitleaks:allow\b", re.IGNORECASE)),
     ("shellcheck-disable", re.compile(r"#\s*shellcheck\s+disable=", re.IGNORECASE)),
     ("zizmor-ignore", re.compile(r"#\s*zizmor\s*:", re.IGNORECASE)),
 )
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 MAX_REVIEW_PAGES = 100
+_C_ESCAPES: dict[str, int] = {
+    "a": 7,
+    "b": 8,
+    "t": 9,
+    "n": 10,
+    "v": 11,
+    "f": 12,
+    "r": 13,
+    '"': 34,
+    "\\": 92,
+}
 
 
 @dataclass(frozen=True)
@@ -127,17 +143,47 @@ def _has_noqa_reason(line: str, match: re.Match[str]) -> bool:
     return paren_in_codes is not None and len(paren_in_codes.group(1).strip()) >= 3
 
 
+def _unquote_git_path(raw: str) -> str:
+    """Decode C-escaped quoted paths emitted by git diff when quoting is active."""
+    if not (len(raw) >= 2 and raw.startswith('"') and raw.endswith('"')):
+        return raw
+    inner = raw[1:-1]
+    buf = bytearray()
+    idx = 0
+    while idx < len(inner):
+        ch = inner[idx]
+        if ch == "\\" and idx + 1 < len(inner):
+            nxt = inner[idx + 1]
+            if idx + 3 < len(inner) and all(c in "01234567" for c in inner[idx + 1 : idx + 4]):
+                buf.append(int(inner[idx + 1 : idx + 4], 8))
+                idx += 4
+                continue
+            if nxt in _C_ESCAPES:
+                buf.append(_C_ESCAPES[nxt])
+                idx += 2
+                continue
+        buf.extend(ch.encode("utf-8"))
+        idx += 1
+    return buf.decode("utf-8", errors="replace")
+
+
 def _classify_noqa(text: str) -> tuple[str, bool] | None:
-    match = NOQA_RE.search(text)
-    if match is None:
+    hits: list[tuple[str, bool]] = []
+    for match in NOQA_RE.finditer(text):
+        codes_group = match.group(1)
+        if codes_group is None:
+            hits.append(("noqa-blanket", _has_noqa_reason(text, match)))
+        elif SEC_CODE_RE.search(codes_group.split("(", 1)[0]):
+            hits.append(("noqa-security", _has_noqa_reason(text, match)))
+    hits.extend(
+        ("ruff-disable", _has_noqa_reason(text, match))
+        for match in RUFF_DISABLE_RE.finditer(text)
+        if SEC_CODE_RE.search(match.group(1))
+    )
+    if not hits:
         return None
-    codes_group = match.group(1)
-    if codes_group is None:
-        return ("noqa-blanket", _has_noqa_reason(text, match))
-    codes_part = codes_group.split("(", 1)[0]
-    if not SEC_CODE_RE.search(codes_part):
-        return None
-    return ("noqa-security", _has_noqa_reason(text, match))
+    hits.sort(key=lambda item: (item[1], item[0] == "noqa-blanket"))
+    return hits[0]
 
 
 def parse_name_status(output: str) -> list[str]:
@@ -150,9 +196,10 @@ def parse_name_status(output: str) -> list[str]:
             continue
         parts = line.split("\t")
         for candidate in parts[1:]:
-            if candidate not in seen:
-                seen.add(candidate)
-                paths.append(candidate)
+            norm = _unquote_git_path(candidate)
+            if norm not in seen:
+                seen.add(norm)
+                paths.append(norm)
     return sorted(paths)
 
 
@@ -193,23 +240,49 @@ def _classify_added_line(path: str, line_no: int, text: str) -> list[Suppression
     return findings
 
 
+def _step_hunk_line(
+    raw: str,
+    current_file: str | None,
+    next_line: int,
+    old_rem: int,
+    new_rem: int,
+    findings: list[SuppressionFinding],
+) -> tuple[int, int, int, bool]:
+    if raw.startswith("+"):
+        if current_file is not None:
+            findings.extend(_classify_added_line(current_file, next_line, raw[1:]))
+        return next_line + 1, old_rem, max(0, new_rem - 1), True
+    if raw.startswith("-"):
+        return next_line, max(0, old_rem - 1), new_rem, True
+    if raw.startswith(" "):
+        return next_line + 1, max(0, old_rem - 1), max(0, new_rem - 1), True
+    if raw.startswith("\\"):
+        return next_line, old_rem, new_rem, True
+    return next_line, 0, 0, False
+
+
 def parse_added_suppressions(patch_text: str) -> list[SuppressionFinding]:
     """Parse added inline security suppressions from unified ``git diff -U0`` text."""
     findings: list[SuppressionFinding] = []
     current_file: str | None = None
-    next_line = 0
+    next_line = old_rem = new_rem = 0
     for raw in patch_text.splitlines():
-        if raw.startswith("+++ "):
-            target = raw[4:].strip()
+        if old_rem > 0 or new_rem > 0:
+            next_line, old_rem, new_rem, consumed = _step_hunk_line(
+                raw, current_file, next_line, old_rem, new_rem, findings
+            )
+            if consumed:
+                continue
+        if raw.startswith("diff --git "):
+            current_file = None
+        elif raw.startswith("+++ "):
+            target = _unquote_git_path(raw[4:].strip())
             current_file = target[2:] if target.startswith("b/") else None if target == "/dev/null" else target
-            continue
-        if raw.startswith(("--- ", "diff --git ")):
-            continue
-        hunk = HUNK_RE.match(raw)
-        if hunk is not None:
-            next_line = int(hunk.group(1))
-            continue
-        if raw.startswith("+") and current_file is not None:
+        elif (hunk := HUNK_RE.match(raw)) is not None:
+            old_rem = 1 if hunk.group(2) is None else int(hunk.group(2))
+            next_line = int(hunk.group(3))
+            new_rem = 1 if hunk.group(4) is None else int(hunk.group(4))
+        elif raw.startswith("+") and not raw.startswith("--- ") and current_file is not None:
             findings.extend(_classify_added_line(current_file, next_line, raw[1:]))
             next_line += 1
     return findings
@@ -226,7 +299,9 @@ def analyze_diff(
     deps = tuple(p for p in touched if _is_dependency_file(p))
     suppressions = tuple(parse_added_suppressions(patch_text))
     unreasoned = tuple(
-        item for item in suppressions if item.kind in {"noqa-security", "noqa-blanket"} and not item.has_reason
+        item
+        for item in suppressions
+        if item.kind in {"noqa-security", "noqa-blanket", "ruff-disable"} and not item.has_reason
     )
     authors = parse_commit_authors(commit_log_text)
     return OversightReport(
@@ -420,8 +495,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     diff_range = f"{args.base}...{args.head}"
-    name_status = _run_git(["diff", "--name-status", diff_range])
-    patch = _run_git(["diff", "-U0", diff_range])
+    name_status = _run_git(["-c", "core.quotePath=false", "diff", "--name-status", diff_range])
+    patch = _run_git(["-c", "core.quotePath=false", "diff", "-U0", diff_range])
     commit_log = _run_git(["log", "--right-only", "--no-merges", "--format=%an <%ae>", diff_range])
     report = analyze_diff(name_status, patch, commit_log)
 

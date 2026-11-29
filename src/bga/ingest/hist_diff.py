@@ -8,6 +8,9 @@ graphics). Shots shorter than ``min_len_s`` are merged into the previous one.
 
 from __future__ import annotations
 
+import math
+import statistics
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
@@ -42,13 +45,14 @@ class ShotCutDetector:
             min_len_s: Shortest shot in seconds.
 
         """
+        safe_fps = fps if math.isfinite(fps) and fps > 0 else 25.0
         self.threshold = threshold
-        self.min_len = max(1, int(min_len_s * fps))
+        self.min_len = max(1, int(min_len_s * safe_fps))
         self.cuts = [0]
         self.n = 0
         self._prev_hist = None
         self._prev_gray = None
-        self._recent: list[float] = []
+        self._recent: deque[float] = deque(maxlen=25)
 
     def update(self, frame_bgr: np.ndarray) -> None:
         """Feed the next frame and record a cut if it starts a new shot.
@@ -65,13 +69,11 @@ class ShotCutDetector:
         if self._prev_hist is not None:
             d = cv2.compareHist(self._prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA)
             pix = float(np.abs(gray - self._prev_gray).mean())
-            base = float(np.median(self._recent)) if self._recent else 0.0
+            base = statistics.median(self._recent) if self._recent else 0.0
             is_cut = (pix > 25.0 and pix > 4 * max(base, 3.0) and d > 0.04) or d > 2 * self.threshold
             if is_cut and self.n - self.cuts[-1] >= self.min_len:
                 self.cuts.append(self.n)
             self._recent.append(pix)
-            if len(self._recent) > 25:
-                self._recent.pop(0)
         self._prev_hist, self._prev_gray = hist, gray
         self.n += 1
 
@@ -85,6 +87,8 @@ class ShotCutDetector:
             [(0, 39), (40, 99)]
 
         """
+        if self.n <= 0:
+            return []
         out = []
         for i, s in enumerate(self.cuts):
             e = (self.cuts[i + 1] - 1) if i + 1 < len(self.cuts) else self.n - 1
@@ -129,8 +133,10 @@ def detect_shots(
     cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():
         raise RuntimeError(f"cannot open {video}")
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    fps = raw_fps if math.isfinite(raw_fps) and raw_fps > 0 else 25.0
+    raw_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    total = raw_total if raw_total > 0 else 0
     det = ShotCutDetector(fps, threshold, min_len_s)
     try:
         while True:

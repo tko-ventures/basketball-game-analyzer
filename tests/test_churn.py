@@ -1,4 +1,4 @@
-from bga.eval.churn import compute_churn, format_churn, id_set_change_events, track_lifetimes
+from bga.eval.churn import compute_churn, id_set_change_events, track_lifetimes
 
 
 def test_empty():
@@ -25,4 +25,3 @@ def test_short_lived_and_survival():
     assert abs(c["short_lived_id_fraction"] - 2 / 3) < 1e-9
     assert c["mean_track_survival_frames"] == 8 / 3
     assert c["median_track_survival_frames"] == 2.0
-    assert format_churn(c).startswith("churn unique=3 ")

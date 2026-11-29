@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <title>Box gold v1</title>
+<link rel="stylesheet" href="/static/common.css">
 <style>
-  body { margin: 0; background: #1a1a19; color: #f0efec; font: 14px/1.4 -apple-system, Helvetica, Arial, sans-serif; overflow: hidden; }
-  header { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; padding: 7px 14px; background: #232322; border-bottom: 1px solid #3a3a38; }
+  body { background: #1a1a19; color: #f0efec; font: 14px/1.4 -apple-system, Helvetica, Arial, sans-serif; display: block; height: auto; }
+  header { flex-wrap: wrap; gap: 4px 18px; align-items: baseline; padding: 7px 14px; background: #232322; border-bottom: 1px solid #3a3a38; }
   header b { font-size: 15px; }
-  .muted { color: #9a998f; }
   .flag { color: #fab219; }
   .ok { color: #5fd35f; }
   #main { display: flex; height: calc(100vh - 40px); }
@@ -24,9 +24,7 @@
   #list div.sel { background: #3987e5; color: #fff; }
   #list div.todo { color: #fab219; }
   #help { font-size: 12px; color: #c3c2b7; margin-top: 10px; }
-  kbd { background: #3a3a38; border-radius: 3px; padding: 0 4px; font-size: 11px; }
-  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; }
-  #toast { position: fixed; bottom: 16px; left: 16px; background: #3987e5; color: #fff; padding: 6px 12px; border-radius: 6px; opacity: 0; transition: opacity .2s; }
+  .sw { margin-right: 4px; vertical-align: 0; }
 </style>
 </head>
 <body>
@@ -64,9 +62,9 @@
   </div>
 </div>
 <div id="toast"></div>
+<script src="/static/common.js"></script>
 <script>
 "use strict";
-const $ = (id) => document.getElementById(id);
 const CLASSES = [
   ["player", "#50dc50"], ["player-in-possession", "#ff8c00"], ["player-jump-shot", "#0078ff"],
   ["player-layup-dunk", "#a000ff"], ["player-shot-block", "#ff00a0"], ["referee", "#00ffff"],
@@ -223,7 +221,7 @@ function renderSide() {
   $("left").textContent = todo ? `${todo} flagged left` : "";
   $("note").textContent = fr.note || "";
   if (b) {
-    const altKind = b.alt && b.alt.sam ? (sameBox(b.xyxy, b.alt.sam) ? "prefill" : "SAM") : (b.alt && b.alt.prefill ? "prefill" : "");
+    const altKind = b.alt && b.alt.sam ? (sameBox01(b.xyxy, b.alt.sam) ? "prefill" : "SAM") : (b.alt && b.alt.prefill ? "prefill" : "");
     const [x1, y1, x2, y2] = b.xyxy;
     $("info").innerHTML = `<b>box ${b.id}</b> <span class="sw" style="background:${COLOR[b.cls]}"></span>${b.cls}` +
       (b.team ? ` · ${b.team}` : "") + (b.tid != null ? ` · track ${b.tid}` : "") +
@@ -238,7 +236,7 @@ function renderSide() {
   $("list").innerHTML = order().map((x) =>
     `<div data-id="${x.id}" class="${x === b ? "sel" : ""} ${isTodo(x) ? "todo" : ""}">${x.id} · ${x.cls}${possMode() && x.id === S.fr.holder ? " · holder" : ""}${x.team ? " · " + x.team : ""}${isTodo(x) ? " · " + x.flags[0] : ""}</div>`).join("");
 }
-const sameBox = (a, b) => a && b && a.every((v, k) => Math.abs(v - b[k]) < 0.01);
+const sameBox01 = (a, b) => sameBox(a, b, 0.01);
 function redraw() { render(); renderSide(); }
 
 // ---------- state changes ----------
@@ -253,21 +251,16 @@ function step(d) {
 function markEdited(b) { b.edited = true; b.checked = true; }
 
 // ---------- server ----------
-async function api(path, body) {
-  const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
-  const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j;
-}
 async function save() {
   clearTimeout(S.saveTimer);
   if (!S.dirty && !S.active) return;
   const secs = Math.round(S.active); S.active = 0;
   try {
-    const r = await api("/api/boxes/frame" + QS, { index: S.i, frame: S.fr, active_seconds: secs });
+    const r = await apiJson("/api/boxes/frame" + QS, { index: S.i, frame: S.fr, active_seconds: secs });
     S.fr.saved_at = r.saved_at;  // the server refuses a save whose stamp differs from the stored frame's
     S.dirty = false; $("save").textContent = "saved";
   } catch (e) { S.active += secs; $("save").textContent = "SAVE FAILED: " + e.message; toast("Save failed: " + e.message); }
 }
-function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.opacity = 1; setTimeout(() => { t.style.opacity = 0; }, 1600); }
 async function go(i) {
   await save();
   S.i = Math.max(0, Math.min(S.q.frames.length - 1, i));
@@ -498,7 +491,7 @@ function undo() {
 }
 
 // ---------- time ----------
-function touch() { const now = Date.now(); if (S.lastInput && now - S.lastInput < 60000) S.active += (now - S.lastInput) / 1000; S.lastInput = now; }
+const touch = () => touchActive(S);
 window.addEventListener("mousemove", () => { if (S.drag) touch(); });
 setInterval(() => {
   if (!S.q) return;
@@ -509,7 +502,7 @@ window.addEventListener("beforeunload", () => { if (S.dirty || S.active) navigat
 window.addEventListener("resize", () => { if (S.imgOk) { fit(); render(); } });
 
 (async () => {
-  S.q = await api("/api/boxes/queue" + QS);
+  S.q = await apiJson("/api/boxes/queue" + QS);
   if (possMode()) {
     S.cands = false; S.drawCls = "player-in-possession";
     document.querySelector("header b").textContent = S.q.title || "Possession queue";

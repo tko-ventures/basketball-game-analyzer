@@ -3,40 +3,12 @@
 <head>
 <meta charset="utf-8">
 <title>Shot gold — shot attempts and ball holders</title>
+<link rel="stylesheet" href="/static/common.css">
 <style>
-  :root {
-    --bg: #161615; --panel: #20201f; --card: #262624; --line: #383835;
-    --text: #f1f0ec; --muted: #9c9b92; --ok: #4fd165; --warn: #f5a623; --bad: #e55353;
-    --home: #e55353; --away: #4a90e2; --ball: #ff9100; --sel: #4fd165; --prop: #f5c542;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font: 13.5px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-    display: flex; flex-direction: column; height: 100vh; overflow: hidden;
-  }
-  header {
-    display: flex; gap: 14px; align-items: center; padding: 8px 14px; flex: none;
-    background: var(--panel); border-bottom: 1px solid var(--line);
-  }
-  header b { font-size: 14.5px; }
-  .tabs { display: flex; gap: 4px; background: #141413; padding: 3px; border-radius: 7px; border: 1px solid var(--line); }
-  .tabs button { background: transparent; border: none; color: var(--muted); padding: 4px 10px; border-radius: 5px;
-    font: inherit; font-size: 12.5px; cursor: pointer; font-weight: 500; white-space: nowrap; }
-  .tabs button.on { background: #3a3a37; color: var(--text); }
   .tabs .cnt { margin-left: 6px; padding: 0 6px; border-radius: 999px; background: #4a3c14; color: var(--prop); font-size: 11px; }
   .tabs .cnt.zero { background: #1f4027; color: var(--ok); }
-  .prog { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
-  .bar { width: 120px; height: 7px; background: #2e2e2b; border-radius: 4px; overflow: hidden; }
-  .bar i { display: block; height: 100%; background: var(--ok); transition: width .25s; }
   #status { margin-left: auto; font-size: 12px; color: var(--muted); text-align: right; }
   #status.ok { color: var(--ok); } #status.err { color: var(--bad); font-weight: 600; }
-  .kbd { display: inline-block; min-width: 18px; padding: 0 5px; border: 1px solid #55554f; border-bottom-width: 2px;
-    border-radius: 4px; font: 11px/16px ui-monospace, Menlo, monospace; text-align: center; color: var(--text); background: #2b2b29; }
-  .btn { background: #2b2b29; color: var(--text); border: 1px solid #47473f; border-radius: 6px;
-    padding: 5px 10px; font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
-  .btn:hover { border-color: #8a8a80; } .btn.on { border-color: var(--text); }
-  .btn:disabled { opacity: .4; cursor: default; }
 
   #task { flex: none; padding: 7px 14px; background: #1b1b1a; border-bottom: 1px solid var(--line); font-size: 13px; }
   #task b { color: var(--prop); }
@@ -58,30 +30,19 @@
   #done small { color: var(--muted); font-size: 13px; }
 
   #strip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; flex: none; min-width: 0; }
-  .thumb { position: relative; border-radius: 6px; overflow: hidden; cursor: pointer; border: 2px solid transparent; background: #000; min-width: 0; }
-  .thumb canvas { display: block; width: 100%; height: auto; }
-  .thumb span { position: absolute; left: 4px; bottom: 3px; font: 11px ui-monospace, Menlo, monospace;
-    background: rgba(0,0,0,.7); padding: 0 4px; border-radius: 3px; }
-  .thumb.gold { border-color: rgba(245,197,66,.6); } .thumb.on { border-color: var(--text); }
   #transport { display: none; flex-direction: column; gap: 6px; flex: none; }
   #timeline { width: 100%; height: 54px; display: block; border-radius: 6px; cursor: pointer; background: #1b1b1a; }
   .ctrl { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   .ctrl .sep { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
   #keysRow { font-size: 12px; color: var(--muted); display: flex; gap: 14px; flex: none; flex-wrap: wrap; }
 
-  aside { border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
-  .card { padding: 12px 16px; border-bottom: 1px solid var(--line); flex: none; }
-  .meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; }
-  .badge { padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
-  .badge.dev { background: #2d3b2f; color: #8fdc9b; } .badge.held { background: #3a2f4d; color: #c3a4f5; }
-  .badge.flagged, .badge.todo { background: #4a3c14; color: var(--prop); } .badge.done { background: #1f4027; color: var(--ok); }
+  .card { flex: none; }
   .badge.first_pass { background: #2f3640; color: #9fb7d6; }
   .teams { margin-top: 8px; display: grid; gap: 2px; font-size: 12.5px; }
-  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .sw { margin-right: 6px; }
   .note { margin-top: 9px; padding: 7px 10px; border-radius: 7px; background: #33301f; border: 1px solid #5a5024; font-size: 13px; line-height: 1.4; }
   .note:empty { display: none; }
-  .facts { margin-top: 10px; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
-  .facts dt { color: var(--muted); } .facts dd { margin: 0; }
+  .facts { font-size: 13px; }
   .answer { display: grid; gap: 7px; }
   .answer button.big { display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left;
     width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid #47473f; background: var(--card);
@@ -275,12 +236,12 @@
     <form method="dialog"><button class="btn" style="padding:7px 18px;border-color:var(--sel)">Start labelling</button></form></div>
 </dialog>
 
+<script src="/static/common.js"></script>
 <script>
 "use strict";
 const S = { shots: [], tab: "shots", si: 0, ii: 0, fi: 0, stripI: 0, zoom: "close", zc: null, playing: null, slow: false,
   hover: null, imgs: new Map(), boxes: new Map(), draft: null, ev: 0, team: "home", ballMode: false, drag: null, tf: null,
   finished: false };
-const $ = (id) => document.getElementById(id);
 const view = $("view"), ctx = view.getContext("2d");
 const PEOPLE_MIN = 0.3, BALL_SNAP_PX = 30, BALL_HALF = 11;
 const TASK = {
@@ -330,9 +291,6 @@ function holderItems() {
 function curShot() { return S.tab === "shots" ? S.shots[S.si] : (holderItems()[S.ii] || {}).shot; }
 function curItem() { return holderItems()[S.ii]; }
 function teamName(shot, t) { return t ? `${t === "home" ? "Home" : "Away"} · ${shot[t].team}` : "?"; }
-function teamColor(t) { return t === "home" ? "#e55353" : t === "away" ? "#4a90e2" : "#9c9b92"; }
-function sameBox(a, b) { return a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.6); }
-function setStatus(t, cls) { const s = $("status"); s.textContent = t; s.className = cls || ""; }
 function fmtT(shot, f) { return `${((f - shot.start) / shot.fps).toFixed(2)} s`; }
 
 // ---------- view ----------

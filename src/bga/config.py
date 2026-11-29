@@ -109,6 +109,8 @@ class RunConfig(BaseModel):
             ...
 
         """
+        if not self.layers:
+            raise ValueError("config must define at least one layer")
         unknown = set(self.layers) - set(LAYERS)
         if unknown:
             raise ValueError(f"unknown layers {sorted(unknown)}; known: {list(LAYERS)}")
@@ -117,6 +119,18 @@ class RunConfig(BaseModel):
             missing = [u for u in LAYERS[layer] if u not in self.layers and u not in opt]
             if missing:
                 raise ValueError(f"layer {layer!r} needs {missing}")
+
+    def _layer_hash(self, layer: str, memo: dict[str, str]) -> str:
+        if layer in memo:
+            return memo[layer]
+        own = self.layers[layer].model_dump()
+        if layer == "shots":  # which sequences run does not change any one sequence's output
+            own["params"] = {k: v for k, v in own["params"].items() if k not in SELECTION_PARAMS}
+        ups = {u: self._layer_hash(u, memo) for u in LAYERS[layer] if u in self.layers}
+        blob = json.dumps({"layer": layer, "own": own, "upstream": ups}, sort_keys=True)
+        digest = hashlib.sha256(blob.encode()).hexdigest()[:8]
+        memo[layer] = digest
+        return digest
 
     def layer_hash(self, layer: str) -> str:
         """Hash one layer's entry together with the hashes of the configured layers it reads.
@@ -138,12 +152,7 @@ class RunConfig(BaseModel):
             '9e3d5b1a'
 
         """
-        own = self.layers[layer].model_dump()
-        if layer == "shots":  # which sequences run does not change any one sequence's output
-            own["params"] = {k: v for k, v in own["params"].items() if k not in SELECTION_PARAMS}
-        ups = {u: self.layer_hash(u) for u in LAYERS[layer] if u in self.layers}
-        blob = json.dumps({"layer": layer, "own": own, "upstream": ups}, sort_keys=True)
-        return hashlib.sha256(blob.encode()).hexdigest()[:8]
+        return self._layer_hash(layer, {})
 
     def config_hash(self) -> str:
         """Hash of every layer's hash: the same for dev and held-out runs of one committed config.
@@ -158,7 +167,8 @@ class RunConfig(BaseModel):
             'fd7c09e9'
 
         """
-        blob = json.dumps({layer: self.layer_hash(layer) for layer in self.layers}, sort_keys=True)
+        memo: dict[str, str] = {}
+        blob = json.dumps({layer: self._layer_hash(layer, memo) for layer in self.layers}, sort_keys=True)
         return hashlib.sha256(blob.encode()).hexdigest()[:8]
 
     def run_dir(self, runs: Path, clip: str, layer: str) -> Path:
@@ -204,12 +214,18 @@ def load_config(path: str | Path, overrides: list[str] | None = None) -> RunConf
 
     """
     data = yaml.safe_load(Path(path).read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("layers"), dict) or not data.get("name"):
+        raise ValueError(f"{path}: config must be a YAML mapping with 'name' and 'layers'")
     for ov in overrides or []:
+        if "=" not in ov:
+            raise ValueError(f"override {ov!r} must have the form layer.key=value")
         key, value = ov.split("=", 1)
         *parents, leaf = key.split(".")
         node = data["layers"]
         for p in parents:
-            node = node.setdefault(p, {})
+            if not isinstance(node.get(p), dict):
+                node[p] = {}
+            node = node[p]
         node[leaf] = yaml.safe_load(value)
     if overrides:
         data["name"] = f"{data['name']}[{','.join(overrides)}]"

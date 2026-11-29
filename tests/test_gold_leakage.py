@@ -69,6 +69,24 @@ class TestGuard:
     def test_accepts_a_non_gold_clip(self):
         assert_no_gold({"20251113_kW4HG-5MLNM_SKROT_Dziki_-_King_8._kolejka"})
 
+    def test_refuses_lowercase_dotted_stem_and_symlink(self, tmp_path: Path):
+        with pytest.raises(ValueError, match="gold clips in a training manifest"):
+            assert_no_gold({"data/clips/20250213_4xmd9fwmqws_pge_start_dziki_skrot_meczu.MP4"})
+        gold_index = tmp_path / "gold.json"
+        gold_index.write_text('{"games": [{"clip": "dotted_24._kolejka", "youtube_id": "XYZ123"}]}')
+        with pytest.raises(ValueError, match="gold clips in a training manifest"):
+            assert_no_gold({"dotted_24._kolejka"}, gold_json=gold_index)
+        target = tmp_path / "dotted_24._kolejka.mp4"
+        target.write_bytes(b"")
+        alias = tmp_path / "innocent_alias.mp4"
+        alias.symlink_to(target)
+        with pytest.raises(ValueError, match="gold clips in a training manifest"):
+            assert_no_gold({str(alias)}, gold_json=gold_index)
+
+    def test_manifest_clips_collects_keyframe_video(self):
+        clips = manifest_clips({"keyframes": [{"clip": "safe", "video": "v_k.mp4"}]})
+        assert clips == {"safe", "v_k.mp4"}
+
 
 def test_weight_id_tracks_the_config():
     cfg = load_train_config(CONFIGS[0])

@@ -14,8 +14,10 @@ Modules are found on disk under each package's directory, never imported, so has
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import importlib.util
+from collections.abc import Iterator
 from pathlib import Path
 
 #: Package whose modules every closure follows, besides the backend's own top-level package.
@@ -52,6 +54,8 @@ def top_level_source(name: str) -> Path | None:
 
 def _module_file(name: str, roots: dict[str, Path]) -> Path | None:
     """Source file of a module or package (its ``__init__.py``) under one of ``roots``, or ``None``."""
+    if not name or not name.strip():
+        return None
     top, *rest = name.split(".")
     root = roots.get(top)
     if root is None or (root.is_file() and rest):
@@ -59,30 +63,79 @@ def _module_file(name: str, roots: dict[str, Path]) -> Path | None:
     if root.is_file():  # a single-file top-level module
         return root
     base = root.joinpath(*rest)
-    for path in (base.with_suffix(".py") if rest else None, base / "__init__.py"):
+    for path in (base / "__init__.py", base.with_suffix(".py") if rest else None):
         if path is not None and path.is_file():
             return path
     return None
 
 
-def _imported(tree: ast.AST, name: str, is_package: bool) -> set[str]:
-    """Dotted names one parsed module imports, with relative imports resolved against ``name``.
+def _is_type_checking_guard(node: ast.AST) -> bool:
+    if not isinstance(node, ast.If):
+        return False
+    test = node.test
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
 
-    For ``from a import b`` both ``a`` and ``a.b`` are returned, since ``b`` may be a submodule.
 
-    """
-    found: set[str] = set()
-    base = name if is_package else name.rpartition(".")[0]
-    for node in ast.walk(tree):
+def _walk_runtime(node: ast.AST) -> Iterator[ast.AST]:
+    yield node
+    if _is_type_checking_guard(node):
+        for child in getattr(node, "orelse", ()):
+            yield from _walk_runtime(child)
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from _walk_runtime(child)
+
+
+def _extract_raw_imports(tree: ast.AST) -> tuple[tuple[str, ...], tuple[tuple[int, str, tuple[str, ...]], ...]]:
+    bare: list[str] = []
+    from_imports: list[tuple[int, str, tuple[str, ...]]] = []
+    for node in _walk_runtime(tree):
         if isinstance(node, ast.Import):
-            found |= {a.name for a in node.names}
+            bare.extend(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if node.level:
-                parts = base.split(".")
-                mod = ".".join(parts[: len(parts) - node.level + 1] + ([mod] if mod else []))
+            from_imports.append((node.level, node.module or "", tuple(a.name for a in node.names)))
+    return tuple(bare), tuple(from_imports)
+
+
+@functools.lru_cache(maxsize=2048)
+def _parsed_file_info(
+    path_str: str, _mtime_ns: int, _size: int
+) -> tuple[tuple[tuple[str, ...], tuple[tuple[int, str, tuple[str, ...]], ...]], str]:
+    text = Path(path_str).read_text()
+    tree = ast.parse(text, filename=path_str)
+    imports = _extract_raw_imports(tree)
+    stripped = ast.dump(_strip_docstrings(tree))
+    return imports, stripped
+
+
+def _file_info(
+    path: Path,
+) -> tuple[tuple[tuple[str, ...], tuple[tuple[int, str, tuple[str, ...]], ...]], str]:
+    st = path.stat()
+    return _parsed_file_info(str(path.resolve()), st.st_mtime_ns, st.st_size)
+
+
+def _resolve_imports(
+    raw_imports: tuple[tuple[str, ...], tuple[tuple[int, str, tuple[str, ...]], ...]],
+    name: str,
+    is_package: bool,
+) -> set[str]:
+    """Resolve runtime imports (excluding ``if TYPE_CHECKING:``) relative to ``name``."""
+    bare, from_imports = raw_imports
+    found = set(bare)
+    base = name if is_package else name.rpartition(".")[0]
+    parts = base.split(".") if base else []
+    for level, mod, names in from_imports:
+        if level:
+            if level > len(parts):
+                continue
+            prefix = parts[: len(parts) - level + 1]
+            mod = ".".join([*prefix, mod] if mod else prefix)
+        if mod:
             found.add(mod)
-            found |= {f"{mod}.{a.name}" for a in node.names}
+            found |= {f"{mod}.{a}" for a in names}
     return found
 
 
@@ -96,7 +149,7 @@ def _strip_docstrings(tree: ast.AST) -> ast.AST:
                 and isinstance(first.value, ast.Constant)
                 and isinstance(first.value.value, str)
             ):
-                node.body = node.body[1:] or [ast.Pass()]
+                node.body = node.body[1:] if isinstance(node, ast.Module) else (node.body[1:] or [ast.Pass()])
     return tree
 
 
@@ -122,6 +175,8 @@ def source_closure(module: str) -> dict[str, Path]:
         (False, False)
 
     """
+    if not module or not module.strip():
+        raise ModuleNotFoundError(f"no Python source for {module!r}")
     tops = {PACKAGE, module.split(".")[0]}
     roots = {top: d for top in tops if (d := top_level_source(top)) is not None}
     if _module_file(module, roots) is None:
@@ -135,8 +190,8 @@ def source_closure(module: str) -> dict[str, Path]:
             continue
         seen[name] = path
         parents = [name.rsplit(".", i)[0] for i in range(1, name.count(".") + 1)]
-        tree = ast.parse(path.read_text(), filename=str(path))
-        todo += parents + sorted(_imported(tree, name, path.name == "__init__.py"))
+        raw_imports, _ = _file_info(path)
+        todo += parents + sorted(_resolve_imports(raw_imports, name, path.name == "__init__.py"))
     return dict(sorted(seen.items()))
 
 
@@ -157,6 +212,6 @@ def source_hash(module: str) -> str:
     """
     digest = hashlib.sha256()
     for name, path in source_closure(module).items():
-        tree = _strip_docstrings(ast.parse(path.read_text(), filename=str(path)))
-        digest.update(f"{name}\n{ast.dump(tree)}\n".encode())
+        _, stripped = _file_info(path)
+        digest.update(f"{name}\n{stripped}\n".encode())
     return digest.hexdigest()[:8]

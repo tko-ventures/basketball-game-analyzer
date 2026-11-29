@@ -28,6 +28,7 @@ TROJAN_CODEPOINTS = frozenset({
     "\u061c",
 })
 NOQA_RE = re.compile(r"#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa(?:\s*:\s*([^#]+)|\b(?![\w:]))", re.IGNORECASE)
+RUFF_DISABLE_RE = re.compile(r"#\s*ruff\s*:\s*disable\[([^\]]+)\]", re.IGNORECASE)
 SEC_CODE_RE = re.compile(r"\bS\d+\b")
 PAREN_REASON_RE = re.compile(r"\(([^)]+)\)")
 ARCHIVE_PIN_RE = re.compile(r"(?:@[0-9a-f]{40}\b|/archive/[0-9a-f]{40}\.(?:tar\.gz|zip)$)")
@@ -336,15 +337,7 @@ def _trojan_source_hits() -> list[str]:
     return hits
 
 
-def _has_noqa_reason(comment: str) -> bool:
-    match = NOQA_RE.search(comment)
-    if match is None:
-        return True
-    codes_group = match.group(1)
-    if codes_group is not None:
-        codes_part = codes_group.split("(", 1)[0]
-        if not SEC_CODE_RE.search(codes_part):
-            return True
+def _match_has_reason(comment: str, match: re.Match[str], codes_group: str | None) -> bool:
     tail = comment[match.end() :].strip()
     if tail.startswith("#") and len(tail.lstrip("#").strip()) >= 3:
         return True
@@ -354,6 +347,19 @@ def _has_noqa_reason(comment: str) -> bool:
             return True
     paren_in_codes = PAREN_REASON_RE.search(codes_group or "")
     return paren_in_codes is not None and len(paren_in_codes.group(1).strip()) >= 3
+
+
+def _has_noqa_reason(comment: str) -> bool:
+    for match in NOQA_RE.finditer(comment):
+        codes_group = match.group(1)
+        if codes_group is not None and not SEC_CODE_RE.search(codes_group.split("(", 1)[0]):
+            continue
+        if not _match_has_reason(comment, match, codes_group):
+            return False
+    for match in RUFF_DISABLE_RE.finditer(comment):
+        if SEC_CODE_RE.search(match.group(1)) and not _match_has_reason(comment, match, match.group(1)):
+            return False
+    return True
 
 
 def _unreasoned_security_noqa(root_dir: str) -> list[str]:
@@ -454,6 +460,9 @@ class TestReasonedSecurityNoqa:
             pytest.param("# ruff: noqa: E501  (sentences kept whole)", True, id="non-security-file-noqa"),
             pytest.param("# noqa: S603  # fixed argv", True, id="inline-security-reasoned"),
             pytest.param("# noqa: S603 ()", False, id="empty-parens-rejected"),
+            pytest.param("# ruff: disable[S307]", False, id="ruff-disable-unreasoned"),
+            pytest.param("# ruff: disable[S307]  # trusted AST", True, id="ruff-disable-reasoned"),
+            pytest.param("# noqa: E501  # noqa: S307", False, id="trailing-security-after-non-security"),
         ],
     )
     def test_comment_reason_parser_handles_blanket_and_file_noqa(self, comment: str, expected_valid: bool):

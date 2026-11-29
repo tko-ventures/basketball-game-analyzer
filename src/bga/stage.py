@@ -7,8 +7,9 @@ dicts written to ``runs/<clip>/<layer>/<backend>@<hash8>/<sequence>.json``.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Protocol
+from typing import Any, ClassVar, Protocol, Self
 
 import cv2
 import numpy as np
@@ -66,6 +67,8 @@ class FrameReader:
                 frames.
 
         """
+        if cache < 0:
+            raise ValueError(f"cache must be non-negative, got {cache}")
         self.max_skip = self.MAX_SKIP if max_skip is None else max_skip
         self.cap = cv2.VideoCapture(video)
         self.pos: int | None = -1  # the last frame decoded; None when the position is unknown (after a failed read)
@@ -77,8 +80,7 @@ class FrameReader:
         step = i - self.pos if self.pos is not None else 0
         if 0 < step <= self.max_skip:
             return all(self.cap.grab() for _ in range(step - 1))
-        self.cap.set(cv2.CAP_PROP_POS_FRAMES, i)  # a failed seek shows in the read that follows
-        return True
+        return self.cap.set(cv2.CAP_PROP_POS_FRAMES, i) is not False
 
     def __call__(self, i: int) -> np.ndarray:
         """Return frame ``i`` as a BGR image, seeking only for a step back or one longer than ``max_skip``.
@@ -93,6 +95,8 @@ class FrameReader:
             IndexError: When the frame cannot be decoded.
 
         """
+        if i < 0:
+            raise IndexError(f"frame {i} unreadable")
         if i in self.cache:
             return self.cache[i]
         ok = self._advance(i)
@@ -101,14 +105,25 @@ class FrameReader:
             self.pos = None
             raise IndexError(f"frame {i} unreadable")
         self.pos = i
-        if len(self.cache) >= self.size:
-            self.cache.pop(next(iter(self.cache)))
-        self.cache[i] = img
+        if self.size > 0:
+            if len(self.cache) >= self.size:
+                self.cache.pop(next(iter(self.cache)))
+            self.cache[i] = img
         return img
 
     def close(self) -> None:
-        """Release the video capture."""
+        """Release the video capture and clear cached frames."""
         self.cap.release()
+        self.pos = None
+        self.cache.clear()
+
+    def __enter__(self) -> Self:
+        """Enter context manager."""
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Release resources when leaving a context manager."""
+        self.close()
 
 
 class Backend(Protocol):
@@ -178,8 +193,10 @@ class BaseBackend:
         """
         unknown = set(params) - set(self.defaults)
         if unknown:
-            raise ValueError(f"{self.layer}/{self.name}: unknown params {sorted(unknown)}")
-        self.p = {**self.defaults, **params}
+            layer = getattr(self, "layer", type(self).__name__)
+            name = getattr(self, "name", "")
+            raise ValueError(f"{layer}/{name}: unknown params {sorted(unknown)}")
+        self.p = {**copy.deepcopy(self.defaults), **params}
         self.weights = weights
 
     def load(self) -> None:

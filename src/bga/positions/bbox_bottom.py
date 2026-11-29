@@ -57,8 +57,9 @@ class BBoxBottom(BaseBackend):
         """
         del read
         tracks = active_tracks(upstream)
-        homographies = upstream["court"]["frames"]
-        scale = court_scale(upstream["court"])
+        court = upstream.get("court") or {}
+        homographies = court.get("frames", {})
+        scale = court_scale(court)
         ids = sorted({int(r[0]) for rows in tracks.values() for r in rows})
         if not ids:
             return {"tracks": {}, "foot_px": {}, "court_m": list(COURT_M), "paths_left_uncleaned": 0}

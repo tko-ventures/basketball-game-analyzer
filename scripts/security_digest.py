@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CODE_SCAN_SUFFIXES = frozenset({".py", ".sh", ".bash", ".yml", ".yaml", ".toml", ".js", ".ts", ".html"})
+CODE_SCAN_SUFFIXES = frozenset({".py", ".pyi", ".sh", ".bash", ".yml", ".yaml", ".toml", ".js", ".ts", ".html"})
 SELF_EXEMPT = frozenset({
     "scripts/check_pr_oversight.py",
     "scripts/security_digest.py",
@@ -21,10 +21,11 @@ SELF_EXEMPT = frozenset({
     "tests/test_security_policy.py",
 })
 NOQA_RE = re.compile(r"#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa(?:\s*:\s*([^#]+)|\b(?![\w:]))", re.IGNORECASE)
+RUFF_DISABLE_RE = re.compile(r"#\s*ruff\s*:\s*disable\[([^\]]+)\]", re.IGNORECASE)
 SEC_CODE_RE = re.compile(r"\bS\d+\b")
 SUPPRESSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("nosec", re.compile(r"#\s*nosec\b", re.IGNORECASE)),
-    ("nosemgrep", re.compile(r"#\s*nosemgrep\b", re.IGNORECASE)),
+    ("nosemgrep", re.compile(r"(?:#|//|<!--)\s*nosemgrep\b", re.IGNORECASE)),
     ("gitleaks-allow", re.compile(r"gitleaks:allow\b", re.IGNORECASE)),
     ("shellcheck-disable", re.compile(r"#\s*shellcheck\s+disable=", re.IGNORECASE)),
     ("zizmor-ignore", re.compile(r"#\s*zizmor\s*:", re.IGNORECASE)),
@@ -73,16 +74,19 @@ def collect_gitleaks_allowlists(text: str, rel: str = ".gitleaks.toml") -> list[
 
 
 def _classify_noqa_kind(line: str) -> str | None:
-    match = NOQA_RE.search(line)
-    if match is None:
-        return None
-    codes_group = match.group(1)
-    if codes_group is None:
-        return "noqa-blanket"
-    codes_part = codes_group.split("(", 1)[0]
-    if SEC_CODE_RE.search(codes_part):
-        return "noqa-security"
-    return None
+    blanket = False
+    for match in NOQA_RE.finditer(line):
+        codes_group = match.group(1)
+        if codes_group is None:
+            blanket = True
+            continue
+        codes_part = codes_group.split("(", 1)[0]
+        if SEC_CODE_RE.search(codes_part):
+            return "noqa-security"
+    for match in RUFF_DISABLE_RE.finditer(line):
+        if SEC_CODE_RE.search(match.group(1)):
+            return "ruff-disable"
+    return "noqa-blanket" if blanket else None
 
 
 def collect_local_suppressions(root: Path = ROOT) -> list[SuppressionEntry]:

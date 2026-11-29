@@ -21,6 +21,7 @@ import datetime as dt
 import json
 import logging
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
@@ -33,12 +34,23 @@ from bga.config import RunConfig, load_config
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 #: Metrics file that ``--write`` appends rows to.
 METRICS_MD = Path("docs/metrics.md")
+
+
+@dataclass(frozen=True)
+class _EvalTable:
+    """Markdown table specification for ``docs/metrics.md`` output."""
+
+    header: str
+    intro: str = ""
+
+
 #: Header of the gold-set table in ``docs/metrics.md`` written by ``bga eval``.
 HEADER = (
     "| date | commit | config | gold | split | HOTA | DetA | AssA | IDF1 | MOTA | IDSW | AP50 | team acc "
     "| number acc (confirmed, wrong) | ms/frame detect, team, court, numbers | notes |\n"
     "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
 )
+_EVAL_TABLE = _EvalTable(HEADER)
 
 
 #: Where trained weights live, one directory per weight id with its ``train.json``.
@@ -186,6 +198,45 @@ def _remote_note(cfg: RunConfig, seqs: list) -> str:
     return ("ms on Modal: " + ", ".join(f"{k} ({v})" for k, v in remote.items())) if remote else ""
 
 
+def _load_eval_configs(
+    paths: list[Path],
+    set_: list[str],
+    *,
+    held_out: bool | None = None,
+    gold: str | None = None,
+    require_provenance: bool = True,
+    require_shots: str | None = None,
+) -> list[tuple[Path, RunConfig]]:
+    """Load run configs for an eval command, validate provenance/shots backend, and apply split/gold params."""
+    loaded: list[tuple[Path, RunConfig]] = []
+    for path in paths:
+        cfg = load_config(path, set_)
+        if require_shots is not None and cfg.layers["shots"].backend != require_shots:
+            raise typer.BadParameter(f"{path}: shots backend is {cfg.layers['shots'].backend!r}, not {require_shots!r}")
+        if require_provenance:
+            _require_provenance(cfg)
+        if held_out is not None:
+            cfg.layers["shots"].params["held_out"] = "only" if held_out else "exclude"
+        if gold is not None:
+            cfg.layers["shots"].params["version"] = gold
+        loaded.append((path, cfg))
+    return loaded
+
+
+def _emit_eval_table(table: _EvalTable, rows: list[str], write: bool) -> None:
+    """Print the formatted markdown table and optionally append rows to ``METRICS_MD``."""
+    typer.echo(table.header + "\n".join(rows))
+    if write:
+        text = METRICS_MD.read_text() if METRICS_MD.exists() else "# Metrics\n\nGold-set scores from `bga eval`.\n\n"
+        METRICS_MD.write_text(_insert_rows(text, table.header, rows, table.intro))
+
+
+def _row_prefix(label: str, cfg: RunConfig, commit: str | None = None) -> str:
+    """Standard leading markdown columns ``| date | commit | `label`@hash |``."""
+    rev = pipeline.git_commit() if commit is None else commit
+    return f"| {dt.date.today().isoformat()} | {rev} | `{label}`@{cfg.config_hash()}"
+
+
 @app.command("eval", help="Run (reusing cached layer outputs) and score each config on the gold set.")
 def eval_(
     config: Annotated[list[Path], typer.Option(help="one or more configs, scored side by side")],
@@ -225,38 +276,28 @@ def eval_(
 
     _setup_logging(verbose)
     rows = []
-    for path in config:
-        cfg = load_config(path, set_)
-        _require_provenance(cfg)
-        cfg.layers["shots"].params["held_out"] = "only" if held_out else "exclude"
-        cfg.layers["shots"].params["version"] = gold
+    for path, cfg in _load_eval_configs(config, set_, held_out=held_out, gold=gold):
         seqs = pipeline.run(
             cfg, remote=remote, remote_layers=remote_layer, remote_gpu=None if remote_gpu == "cpu" else remote_gpu
         )
         s = score(cfg, seqs, gold=gold)
         row_note = "; ".join(x for x in (note, _remote_note(cfg, seqs)) if x)
         ms = s["ms"]
-        row = (
-            f"| {dt.date.today().isoformat()} | {pipeline.git_commit()} | `{path.stem}`@{cfg.config_hash()} "
-            f"| {gold} | {'held-out' if held_out else 'dev'} ({s['sequences']} shots) "
-            f"| {_fmt(s['HOTA'])} | {_fmt(s['DetA'])} | {_fmt(s['AssA'])} "
-            f"| {_fmt(s['IDF1'])} | {_fmt(s['MOTA'])} "
+        rows.append(
+            f"{_row_prefix(path.stem, cfg)} | {gold} | {'held-out' if held_out else 'dev'} ({s['sequences']} shots) "
+            f"| {_fmt(s['HOTA'])} | {_fmt(s['DetA'])} | {_fmt(s['AssA'])} | {_fmt(s['IDF1'])} | {_fmt(s['MOTA'])} "
             f"| {s['IDSW']} | {_fmt(s.get('AP50'))} | {_fmt(s['team_acc'])} ({s['team_tracks']}) "
             f"| {_fmt(s.get('id_acc'))} ({_fmt(s.get('id_confirmed'))}, {s.get('id_wrong', '–')}; "
             f"{s.get('id_tracks', 0)} tracks) "
             f"| {_fmt(ms.get('detect'), 0)}, {_fmt(ms.get('team'), 0)}, {_fmt(ms.get('court'), 0)}, "
             f"{_fmt(ms.get('numbers'), 0)} | {row_note} |"
         )
-        rows.append(row)
         typer.echo(
             f"{cfg.name}@{cfg.config_hash()}: HOTA {s['HOTA']:.3f} IDF1 {s['IDF1']:.3f} MOTA {s['MOTA']:.3f} "
             f"AP50 {_fmt(s.get('AP50'))} team {_fmt(s['team_acc'])} ids/seq {s['pred_ids_per_seq']:.1f} "
             f"short-lived {s['churn_short_lived']:.2f} ms {ms}"
         )
-    typer.echo(HEADER + "\n".join(rows))
-    if write:
-        text = METRICS_MD.read_text() if METRICS_MD.exists() else "# Metrics\n\nGold-set scores from `bga eval`.\n\n"
-        METRICS_MD.write_text(_insert_rows(text, HEADER, rows))
+    _emit_eval_table(_EVAL_TABLE, rows, write)
 
 
 def _weights_cell(weights: str | None) -> str:
@@ -347,25 +388,19 @@ def eval_detect(
 
     _setup_logging(verbose)
     rows = []
-    for path in config:
-        cfg = load_config(path, set_)
-        _require_provenance(cfg)
-        cfg.layers["shots"].params["held_out"] = "only" if held_out else "exclude"
+    for _, cfg in _load_eval_configs(config, set_, held_out=held_out):
         seqs = pipeline.run(cfg, layers=["shots", "detect"])
         s = detect_score(cfg, seqs, Path("runs"), Path("data/gold") / gold / "boxes.json")
         c = s["classes"]
         rare = "; ".join(f"{short} {_ap_cell(c[k])}" for k, short in RARE.items())
         rows.append(
-            f"| {dt.date.today().isoformat()} | {pipeline.git_commit()} | `{cfg.name}`@{cfg.config_hash()} "
-            f"| {_weights_cell(cfg.layers['detect'].weights)} | {gold} "
+            f"{_row_prefix(cfg.name, cfg)} | {_weights_cell(cfg.layers['detect'].weights)} | {gold} "
             f"| {'held-out' if held_out else 'dev'} ({s['frames']}) "
             + "".join(f"| {_ap_cell(c[k])} " for k in (PEOPLE, "ball", "number", "rim", "player", "referee"))
             + f"| {_ap_cell(c['player-in-possession'])} | {rare} | {_fmt(s['ms_per_frame'], 0)} | {note} |"
         )
         typer.echo(f"{cfg.name}@{cfg.config_hash()}: " + ", ".join(f"{k} {_ap_cell(v)}" for k, v in c.items()))
-    typer.echo(DETECT_HEADER + "\n".join(rows))
-    if write:
-        METRICS_MD.write_text(_insert_rows(METRICS_MD.read_text(), DETECT_HEADER, rows, DETECT_INTRO))
+    _emit_eval_table(_EvalTable(DETECT_HEADER, DETECT_INTRO), rows, write)
 
 
 #: Header of the court table in ``docs/metrics.md`` written by ``bga eval-court``.
@@ -414,24 +449,18 @@ def eval_court(
     from bga.eval.court import score as court_score
 
     rows = []
-    for path in config:
-        cfg = load_config(path)
-        _require_provenance(cfg)
+    for path, cfg in _load_eval_configs(config, []):
         entry = cfg.layers["court"]
         s = court_score(cfg, held_out=held_out)
         a = s["summary"]["all"]
         arenas = "; ".join(f"{h} {_fmt(v['paint_m'], 2)}" for h, v in s["summary"].items() if h != "all")
         rows.append(
-            f"| {dt.date.today().isoformat()} | {pipeline.git_commit()} | `{path.stem}`@{cfg.config_hash()} "
-            f"| {_weights_cell(entry.weights)} | {'held-out' if held_out else 'dev'} "
-            f"| {a['n']} ({a['unmapped']}) "
-            f"| {_fmt(a['median_m'], 2)} | {_fmt(a['paint_m'], 2)} | {_fmt(a['paint_under_0_5'], 2)} "
-            f"| {arenas} | {s['ms_per_frame']:.0f} | {note} |"
+            f"{_row_prefix(path.stem, cfg)} | {_weights_cell(entry.weights)} | {'held-out' if held_out else 'dev'} "
+            f"| {a['n']} ({a['unmapped']}) | {_fmt(a['median_m'], 2)} | {_fmt(a['paint_m'], 2)} "
+            f"| {_fmt(a['paint_under_0_5'], 2)} | {arenas} | {s['ms_per_frame']:.0f} | {note} |"
         )
         typer.echo(json.dumps(s["summary"], indent=1))
-    typer.echo(COURT_HEADER + "\n".join(rows))
-    if write:
-        METRICS_MD.write_text(_insert_rows(METRICS_MD.read_text(), COURT_HEADER, rows, COURT_INTRO))
+    _emit_eval_table(_EvalTable(COURT_HEADER, COURT_INTRO), rows, write)
 
 
 #: Header of the appearance table in ``docs/metrics.md`` written by ``bga eval-appearance``.
@@ -500,26 +529,19 @@ def eval_appearance(
 
     _setup_logging(verbose)
     rows = []
-    for path in config:
-        cfg = load_config(path)
-        _require_provenance(cfg)
-        cfg.layers["shots"].params["held_out"] = "only" if held_out else "exclude"
-        cfg.layers["shots"].params["version"] = gold
+    for path, cfg in _load_eval_configs(config, [], held_out=held_out, gold=gold):
         s = appearance_score(cfg, gold=gold)
         re, cs = s["reassoc"], s["cross_shot"]
         counts = ", ".join(f"{r.n} ({_fmt(r.chance)})" for r in (*(re[g] for g in GAPS_S), cs))
         rows.append(
-            f"| {dt.date.today().isoformat()} | {pipeline.git_commit()} | `{path.stem}`@{cfg.config_hash()} "
-            f"| {_weights_cell(cfg.layers['appearance'].weights)} | {gold} "
+            f"{_row_prefix(path.stem, cfg)} | {_weights_cell(cfg.layers['appearance'].weights)} | {gold} "
             f"| {'held-out' if held_out else 'dev'} ({s['sequences']}, {s['boxes']}) "
             + "".join(f"| {_rank_cell(re[g])} " for g in GAPS_S)
             + f"| {_rank_cell(cs)} | {counts} | {_fmt(s['ms_per_crop'], 1)} | {note} |"
         )
         by_game = "; ".join(f"{k}: {_rank_cell(v)} ({v.n})" for k, v in s["cross_shot_by_game"].items())
         typer.echo(f"{cfg.name}@{cfg.config_hash()}: cross-shot by game: {by_game}")
-    typer.echo(APPEARANCE_HEADER + "\n".join(rows))
-    if write:
-        METRICS_MD.write_text(_insert_rows(METRICS_MD.read_text(), APPEARANCE_HEADER, rows, APPEARANCE_INTRO))
+    _emit_eval_table(_EvalTable(APPEARANCE_HEADER, APPEARANCE_INTRO), rows, write)
 
 
 #: Header of the number-reader table in ``docs/metrics.md`` written by ``bga eval-numbers``.
@@ -570,23 +592,17 @@ def eval_numbers(
 
     _setup_logging(verbose)
     rows = []
-    for path in config:
-        cfg = load_config(path)
-        _require_provenance(cfg)
-        cfg.layers["shots"].params["held_out"] = "only" if held_out else "exclude"
+    for path, cfg in _load_eval_configs(config, [], held_out=held_out):
         s = numbers_score(cfg)
         rows.append(
-            f"| {dt.date.today().isoformat()} | {pipeline.git_commit()} | `{path.stem}`@{cfg.config_hash()} "
-            f"| {_weights_cell(cfg.layers['numbers'].weights)} | v1 "
+            f"{_row_prefix(path.stem, cfg)} | {_weights_cell(cfg.layers['numbers'].weights)} | v1 "
             f"| {'held-out' if held_out else 'dev'} ({s['sequences']}, {s['crops']}) "
             f"| {_fmt(s['top1_roster'])} ({s['legible']}) | {_fmt(s['top1_free'])} | {_fmt(s['answered'])} "
             f"| {_fmt(s['refused'])} ({s['refuse']}) | {_fmt(s['ece'])} | {_fmt(s['ms_per_crop'], 0)} | {note} |"
         )
         if verbose:
             typer.echo("wrong (id, label, answer): " + ", ".join(f"{i} {lab}→{a}" for i, lab, a in s["wrong"]))
-    typer.echo(NUMBERS_HEADER + "\n".join(rows))
-    if write:
-        METRICS_MD.write_text(_insert_rows(METRICS_MD.read_text(), NUMBERS_HEADER, rows, NUMBERS_INTRO))
+    _emit_eval_table(_EvalTable(NUMBERS_HEADER, NUMBERS_INTRO), rows, write)
 
 
 #: Header of the 2D positions table in ``docs/metrics.md`` written by ``bga eval-positions``.
@@ -639,23 +655,18 @@ def eval_positions(
 
     _setup_logging(verbose)
     rows = []
-    for path in config:
-        cfg = load_config(path, set_)
-        _require_provenance(cfg)
-        cfg.layers["shots"].params["held_out"] = "only" if held_out else "exclude"
+    for _, cfg in _load_eval_configs(config, set_, held_out=held_out):
         s = positions_score(cfg, held_out=held_out)
         pos_b = cfg.layers["positions"].backend
         crt_b = cfg.layers["court"].backend if "court" in cfg.layers else "–"
+        split = "held-out" if held_out else "dev"
         rows.append(
-            f"| {dt.date.today().isoformat()} | {pipeline.git_commit()} | `{cfg.name}`@{cfg.config_hash()} "
-            f"| {pos_b} | {crt_b} | {'held-out' if held_out else 'dev'} ({s['sequences']}) "
+            f"{_row_prefix(cfg.name, cfg)} | {pos_b} | {crt_b} | {split} ({s['sequences']}) "
             f"| {_fmt(s['kf_med_m'])} ({s['kf_points']}) | {_fmt(s['kf_p90_m'])} | {_fmt(s['on_court'])} "
             f"| {_fmt(s['cov'])} | {_fmt(s['speed_p95'], 2)} | {_fmt(s['jump_pct'])} | {_fmt(s['pose_pct'])} "
             f"| {s['airborne_frames']} | {_fmt(s['ms_per_frame'], 1)} | {note} |"
         )
-    typer.echo(POSITIONS_HEADER + "\n".join(rows))
-    if write:
-        METRICS_MD.write_text(_insert_rows(METRICS_MD.read_text(), POSITIONS_HEADER, rows, POSITIONS_INTRO))
+    _emit_eval_table(_EvalTable(POSITIONS_HEADER, POSITIONS_INTRO), rows, write)
 
 
 #: Header of the ball, possession, and shots table in ``docs/metrics.md`` written by ``bga eval-ball``.
@@ -723,10 +734,7 @@ def eval_ball(
     _setup_logging(verbose)
     rows = []
     sg_path = GOLD_V1_SHOT_GOLD if shot_gold else None
-    for path in config:
-        cfg = load_config(path, set_)
-        _require_provenance(cfg)
-        cfg.layers["shots"].params["held_out"] = "only" if held_out else "exclude"
+    for _, cfg in _load_eval_configs(config, set_, held_out=held_out):
         s = ball_score(cfg, shot_gold_path=sg_path)
         ball_b = cfg.layers["ball"].backend
         det_w = _weights_cell(cfg.layers["detect"].weights)
@@ -747,17 +755,15 @@ def eval_ball(
             else "–"
         )
         rows.append(
-            f"| {dt.date.today().isoformat()} | {pipeline.git_commit()} | `{cfg.name}`@{cfg.config_hash()} "
-            f"| {ball_b} | {det_w} | {'held-out' if held_out else 'dev'} ({s['sequences']}, {s['box_frames']}) "
+            f"{_row_prefix(cfg.name, cfg)} | {ball_b} | {det_w} "
+            f"| {'held-out' if held_out else 'dev'} ({s['sequences']}, {s['box_frames']}) "
             f"| {_fmt(s['ball_f1'])} ({_fmt(s['ball_r'], 2)}, {_fmt(s['ball_med_px'], 1)}) "
             f"| {_fmt(s['poss_acc'])} | {_fmt(s['holder_f1'])} | {_fmt(s['team_acc'])} "
             f"| {shot_cell} | {_fmt(s['shot_outcome_acc'])} "
             f"({_fmt(s['shot_made_r'], 2)}/{_fmt(s['shot_missed_r'], 2)}) | {_fmt(s['shot_shooter_acc'])} "
             f"| {_fmt(s['ms_per_frame'], 2)} | {note} | {ft_cell} | {att_cell} |"
         )
-    typer.echo(BALL_HEADER + "\n".join(rows))
-    if write:
-        METRICS_MD.write_text(_insert_rows(METRICS_MD.read_text(), BALL_HEADER, rows, BALL_INTRO))
+    _emit_eval_table(_EvalTable(BALL_HEADER, BALL_INTRO), rows, write)
 
 
 #: Header of the Layer 0 camera table in ``docs/metrics.md`` written by ``bga eval-ingest``.
@@ -808,12 +814,10 @@ def eval_ingest(
     from bga.ingest.video import VideoShots
 
     _setup_logging(verbose)
-    runs = []
-    for path in config:
-        cfg = load_config(path, set_)
-        if cfg.layers["shots"].backend != "video":
-            raise typer.BadParameter(f"{path}: shots backend is {cfg.layers['shots'].backend!r}, not 'video'")
-        runs.append((cfg, VideoShots(cfg.layers["shots"].params).p))
+    runs = [
+        (cfg, VideoShots(cfg.layers["shots"].params).p)
+        for _, cfg in _load_eval_configs(config, set_, require_provenance=False, require_shots="video")
+    ]
     scores = {}  # configs with the same frames per shot share one read of each game
     for samples in dict.fromkeys(p["samples"] for _, p in runs):
         group = [i for i, (_, p) in enumerate(runs) if p["samples"] == samples]
@@ -824,14 +828,12 @@ def eval_ingest(
         s = scores[i]
         games = ", ".join(f"{k} {v:.3f}" for k, v in s.per_game.items())
         rows.append(
-            f"| {dt.date.today().isoformat()} | {pipeline.git_commit()} | `{cfg.name}`@{cfg.config_hash()} "
-            f"| {p['camera']['backend']} | {p['samples']} | {'held-out' if held_out else 'dev'} ({s.games}, {s.shots}) "
+            f"{_row_prefix(cfg.name, cfg)} | {p['camera']['backend']} | {p['samples']} "
+            f"| {'held-out' if held_out else 'dev'} ({s.games}, {s.shots}) "
             f"| {_fmt(s.acc)} | {_fmt(s.central_p)} | {_fmt(s.central_r)} | {games} | {_fmt(s.ms_per_shot, 0)} "
             f"| {note} |"
         )
-    typer.echo(INGEST_HEADER + "\n".join(rows))
-    if write:
-        METRICS_MD.write_text(_insert_rows(METRICS_MD.read_text(), INGEST_HEADER, rows, INGEST_INTRO))
+    _emit_eval_table(_EvalTable(INGEST_HEADER, INGEST_INTRO), rows, write)
 
 
 #: Header of the Layer 0 cuts table in ``docs/metrics.md`` written by ``bga eval-cuts``.
@@ -884,24 +886,19 @@ def eval_cuts(
 
     _setup_logging(verbose)
     rows = []
-    for path in config:
-        cfg = load_config(path, set_)
-        if cfg.layers["shots"].backend != "video":
-            raise typer.BadParameter(f"{path}: shots backend is {cfg.layers['shots'].backend!r}, not 'video'")
+    for _, cfg in _load_eval_configs(config, set_, require_provenance=False, require_shots="video"):
         params = VideoShots(cfg.layers["shots"].params).p
         s = score_cuts(params, held_out=held_out)
         k = s.counts
         games = ", ".join(f"{y} {_fmt(c.precision)}/{_fmt(c.recall)}" for y, c in s.per_game.items())
         sample = f"agreement sample {s.sample_real}/{s.sample_read} real"
         rows.append(
-            f"| {dt.date.today().isoformat()} | {pipeline.git_commit()} | `{cfg.name}`@{cfg.config_hash()} "
-            f"| {params['cuts']['backend']} | {'held-out' if held_out else 'dev'} ({s.games}, {k.tp + k.fn}) "
+            f"{_row_prefix(cfg.name, cfg)} | {params['cuts']['backend']} "
+            f"| {'held-out' if held_out else 'dev'} ({s.games}, {k.tp + k.fn}) "
             f"| {_fmt(k.precision)} | {_fmt(k.recall)} | {games} | {k.unseen} | {k.dup} "
             f"| {'; '.join(x for x in (note, sample) if x)} |"
         )
-    typer.echo(CUTS_HEADER + "\n".join(rows))
-    if write:
-        METRICS_MD.write_text(_insert_rows(METRICS_MD.read_text(), CUTS_HEADER, rows, CUTS_INTRO))
+    _emit_eval_table(_EvalTable(CUTS_HEADER, CUTS_INTRO), rows, write)
 
 
 def _shots_split(held_out: bool, all_splits: bool) -> str:
@@ -1105,7 +1102,7 @@ def backends() -> None:
         shots: gold
 
     """
-    for layer, names in registry.available().items():
+    for layer, names in registry.list_backends().items():
         typer.echo(f"{layer}: {', '.join(names)}")
 
 

@@ -196,9 +196,8 @@ def _draw_radar_ball_and_shots(
 
 def _draw_header(top: np.ndarray, seq: Sequence, frame_idx: int, backend: str) -> None:
     """Draw a compact translucent header bar with sequence name, timestamp, and team colour legend."""
-    overlay = top.copy()
-    cv2.rectangle(overlay, (0, 0), (top.shape[1], 32), (18, 18, 18), -1)
-    cv2.addWeighted(overlay, 0.65, top, 0.35, 0.0, top)
+    bar = top[:32]
+    bar[:] = (bar.astype(np.float32) * 0.35 + np.array([18.0, 18.0, 18.0], dtype=np.float32) * 0.65).astype(np.uint8)
     t_s = frame_idx / seq.fps if seq.fps > 0 else 0.0
     home = (seq.meta.get("home") or {}).get("team", "home")
     away = (seq.meta.get("away") or {}).get("team", "away")

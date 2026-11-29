@@ -50,6 +50,8 @@ def sample_positions(start: int, end: int, samples: int) -> list[int]:
         [25, 50, 75]
 
     """
+    if start > end or samples <= 0:
+        return []
     return [start + round((end - start) * (k + 1) / (samples + 1)) for k in range(samples)]
 
 
@@ -72,7 +74,7 @@ def read_shot_frames(video: str, shots: list[dict], samples: int) -> list[list[n
 
     """
     wanted = sorted({f for s in shots for f in sample_positions(s["start"], s["end"], samples)})
-    read, got = FrameReader(video, max_skip=READ_AHEAD), {}
+    read, got = FrameReader(video, cache=1, max_skip=READ_AHEAD), {}
     try:
         for f in wanted:
             try:
@@ -192,15 +194,25 @@ class SiglipZeroShot(CameraBackend):
         """
         import torch
 
+        batch_size = max(1, int(self.p["batch"]))
         rows = []
-        for i in range(0, len(frames), self.p["batch"]):
-            rgb = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in frames[i : i + self.p["batch"]]]
+        for i in range(0, len(frames), batch_size):
+            rgb = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in frames[i : i + batch_size]]
             with torch.no_grad():
                 x = self.processor(images=rgb, return_tensors="pt").to(self.device)
                 out = self.model.get_image_features(**x)
             out = getattr(out, "pooler_output", out)
             rows.append(torch.nn.functional.normalize(out, dim=-1).float().cpu().numpy())
         return np.concatenate(rows) if rows else np.zeros((0, self.text.shape[1]), np.float32)
+
+    def _votes(self, emb: np.ndarray) -> np.ndarray:
+        n_central = len(self.p["central"])
+        if n_central == 0:
+            return np.zeros(len(emb), dtype=bool)
+        if n_central >= len(self.text):
+            return np.ones(len(emb), dtype=bool)
+        sims = emb @ self.text.T
+        return sims[:, :n_central].max(1) > sims[:, n_central:].max(1)
 
     def score_shots(self, shots: list[list[np.ndarray]]) -> list[float]:
         """Share of each shot's frames whose nearest prompt is a ``central`` prompt.
@@ -219,9 +231,9 @@ class SiglipZeroShot(CameraBackend):
 
         """
         flat = [f for fs in shots for f in fs]
-        sims = self.embed(flat) @ self.text.T
-        n_central = len(self.p["central"])
-        votes = sims[:, :n_central].max(1) > sims[:, n_central:].max(1)
+        if not flat:
+            return [0.0 for _ in shots]
+        votes = self._votes(self.embed(flat))
         out, i = [], 0
         for fs in shots:
             out.append(float(votes[i : i + len(fs)].mean()) if fs else 0.0)
@@ -251,6 +263,13 @@ def hsv_feature(frame: np.ndarray) -> np.ndarray:
     return (h / max(float(np.linalg.norm(h)), 1e-9)).astype(np.float32)
 
 
+def _unit_vec(vec: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(vec))
+    if not np.isfinite(norm) or norm <= 1e-9:
+        return np.zeros_like(vec, dtype=np.float32)
+    return (vec / norm).astype(np.float32, copy=False)
+
+
 def robust_centroid(x: np.ndarray, keep: float = 0.6, iters: int = 5) -> np.ndarray:
     """Unit centroid of the rows most like each other: refit on the ``keep`` share nearest the last centroid.
 
@@ -260,7 +279,7 @@ def robust_centroid(x: np.ndarray, keep: float = 0.6, iters: int = 5) -> np.ndar
         iters: Number of refits.
 
     Returns:
-        The unit centroid.
+        The unit centroid (or zero vector when inputs cancel or are non-finite).
 
     Examples:
         >>> x = np.array([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
@@ -268,11 +287,19 @@ def robust_centroid(x: np.ndarray, keep: float = 0.6, iters: int = 5) -> np.ndar
         [1.0, 0.0]
 
     """
-    cen = x.mean(0)
+    if len(x) == 0:
+        raise ValueError("robust_centroid requires at least one row")
+    if not 0.0 < keep <= 1.0:
+        raise ValueError(f"keep must be in (0, 1], got {keep}")
+    clean = np.where(np.isfinite(x), x, 0.0)
+    cen = clean.mean(0)
     for _ in range(iters):
-        sim = x @ (cen / max(float(np.linalg.norm(cen)), 1e-9))
-        cen = x[sim >= np.quantile(sim, 1.0 - keep)].mean(0)
-    return cen / max(float(np.linalg.norm(cen)), 1e-9)
+        unit = _unit_vec(cen)
+        if not np.any(unit):
+            return unit
+        sim = clean @ unit
+        cen = clean[sim >= np.quantile(sim, 1.0 - keep)].mean(0)
+    return _unit_vec(cen)
 
 
 @register("camera", "siglip_game")
@@ -313,20 +340,20 @@ class SiglipGame(SiglipZeroShot):
             True
 
         """
+        feat_name = self.p["feature"]
+        if feat_name not in {"hsv", "siglip"}:
+            raise ValueError(f"unknown camera feature {feat_name!r}")
         flat = [f for fs in shots for f in fs]
+        if not flat:
+            return [0.0 for _ in shots]
         emb = self.embed(flat)
-        n_central = len(self.p["central"])
-        sims = emb @ self.text.T
-        votes = sims[:, :n_central].max(1) > sims[:, n_central:].max(1)
-        if self.p["feature"] == "siglip":
-            frame_feat = emb
-        else:
-            frame_feat = np.stack([hsv_feature(f) for f in flat] or [np.zeros(144, np.float32)])
+        votes = self._votes(emb)
+        frame_feat = emb if feat_name == "siglip" else np.stack([hsv_feature(f) for f in flat])
         scores, feats, i = [], [], 0
         for fs in shots:
             scores.append(float(votes[i : i + len(fs)].mean()) if fs else 0.0)
             v = frame_feat[i : i + len(fs)].mean(0) if fs else np.zeros(frame_feat.shape[1])
-            feats.append(v / max(float(np.linalg.norm(v)), 1e-9))
+            feats.append(_unit_vec(v))
             i += len(fs)
         cand = [k for k, s in enumerate(scores) if s >= 0.5]
         if not cand:

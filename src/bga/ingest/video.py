@@ -53,8 +53,11 @@ def entry_key(kind: str, entry: dict, extra: str = "") -> str:
         8
 
     """
+    norm = {"backend": entry["backend"], "params": entry.get("params") or {}}
+    if "weights" in entry:
+        norm["weights"] = entry["weights"]
     module = registry.get(kind, entry["backend"]).__module__
-    blob = json.dumps({"entry": entry, "source": source_hash(module), "extra": extra}, sort_keys=True)
+    blob = json.dumps({"entry": norm, "source": source_hash(module), "extra": extra}, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:8]
 
 
@@ -110,7 +113,7 @@ class VideoShots(BaseBackend):
         write_atomic(path, json.dumps(value))
         return value
 
-    def game_cuts(self, clip: str, video: str) -> list[dict]:
+    def game_cuts(self, clip: str, video: str, *, _key: str | None = None) -> list[dict]:
         """The cut detector's shots of one video, from the cache or computed once.
 
         Args:
@@ -126,7 +129,7 @@ class VideoShots(BaseBackend):
             0
 
         """
-        key = entry_key("cuts", self.p["cuts"])
+        key = _key or entry_key("cuts", self.p["cuts"])
 
         def cut() -> list[dict]:
             log.info("cuts/%s on %s", self.p["cuts"]["backend"], clip)
@@ -136,7 +139,9 @@ class VideoShots(BaseBackend):
             Path(self.p["cache"]) / clip / "ingest" / f"cuts-{self.p['cuts']['backend']}@{key}.json", cut
         )
 
-    def game_shots(self, clip: str, video: str) -> tuple[list[dict], list[float]]:
+    def game_shots(
+        self, clip: str, video: str, *, _cuts_key: str | None = None, _cam_key: str | None = None
+    ) -> tuple[list[dict], list[float]]:
         """Cuts and camera scores of one video, from the cache or computed once.
 
         Args:
@@ -152,9 +157,9 @@ class VideoShots(BaseBackend):
             True
 
         """
-        shots = self.game_cuts(clip, video)
-        cuts_key = entry_key("cuts", self.p["cuts"])
-        cam_key = entry_key("camera", self.p["camera"], f"{cuts_key}/{self.p['samples']}")
+        cuts_key = _cuts_key or entry_key("cuts", self.p["cuts"])
+        shots = self.game_cuts(clip, video, _key=cuts_key)
+        cam_key = _cam_key or entry_key("camera", self.p["camera"], f"{cuts_key}/{self.p['samples']}")
         root = Path(self.p["cache"]) / clip / "ingest"
 
         def score() -> list[float]:
@@ -181,15 +186,26 @@ class VideoShots(BaseBackend):
             'vHfwZeG4BPw_v...'
 
         """
+        stride = int(self.p["stride"])
+        if stride <= 0:
+            raise ValueError(f"stride must be positive, got {stride}")
+        cuts_key = entry_key("cuts", self.p["cuts"])
+        cam_key = entry_key("camera", self.p["camera"], f"{cuts_key}/{self.p['samples']}")
         out = []
         for clip in self.p["clips"]:
             labels = json.loads((Path(self.p["labels"]) / f"{clip}.json").read_text())
-            fps, ytid = float(labels["fps"]), clip.split("_")[1]
-            shots, scores = self.game_shots(clip, labels["clip"])
+            fps = float(labels["fps"])
+            if fps <= 0:
+                raise ValueError(f"{clip}: fps must be positive, got {fps}")
+            parts = clip.split("_")
+            ytid = parts[1] if len(parts) > 1 and parts[1] else clip
+            shots, scores = self.game_shots(clip, labels["clip"], _cuts_key=cuts_key, _cam_key=cam_key)
             for i, (s, score) in enumerate(zip(shots, scores, strict=True)):
                 if score < 0.5 or (s["end"] - s["start"] + 1) / fps < self.p["min_s"]:
                     continue
-                frames = shot_frames(s["start"], s["end"], self.p["stride"])
+                frames = shot_frames(s["start"], s["end"], stride)
+                if not frames:
+                    continue
                 out.append(Sequence(f"{ytid}_v{i}", clip, labels["clip"], i, frames, fps, labels.get("meta", {})))
         return out
 
