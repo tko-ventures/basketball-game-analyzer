@@ -360,4 +360,4 @@ class SiglipGame(SiglipZeroShot):
             return scores
         x = np.stack(feats)
         sim = x @ robust_centroid(x[cand], self.p["keep"])
-        return [s if (s < 0.5 or sim[k] >= self.p["min_sim"]) else 0.0 for k, s in enumerate(scores)]
+        return [s if sim[k] >= self.p["min_sim"] else 0.0 for k, s in enumerate(scores)]

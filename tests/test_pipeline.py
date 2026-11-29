@@ -245,3 +245,31 @@ class TestStaleCode:
         install(2)
         pipeline.run(FAKE_CFG, runs=tmp_path)
         assert fake_output(tmp_path, "team")["value"] == 2
+
+
+class TestOutputsMemory:
+    def test_meta_fields_retains_only_wall_and_remote(self):
+        out = {"wall_s": 1.25, "remote": REMOTE, "frames": {"0": []}, "arrays": {"e": np.ones((2, 2))}}
+        assert pipeline._meta_fields(out) == {"wall_s": 1.25, "remote": REMOTE}
+
+    def test_local_sequences_outputs_drops_large_payloads(self, tmp_path):
+        class _SeqBackend:
+            def run(self, seq, upstream, read):
+                return {"wall_s": 0.4, "frames": {"0": [1, 2, 3]}, "arrays": {"e": np.ones((4, 2))}}
+
+        outputs: dict[str, dict] = {}
+        done: list[Sequence] = []
+        pipeline._run_local_sequences(CFG, tmp_path, "detect", _SeqBackend(), [S1], done, outputs)
+        assert outputs == {"clip_s1": {"wall_s": 0.4}}
+
+    def test_local_clips_outputs_drops_large_payloads(self, tmp_path):
+        class _ClipBackend:
+            def run_clip(self, seqs, upstreams):
+                return {s.name: {"wall_s": 0.7, "frames": {"0": [1]}, "arrays": {"e": np.ones((2, 2))}} for s in seqs}
+
+        outputs: dict[str, dict] = {}
+        done: list[Sequence] = []
+        pipeline._run_local_clips(
+            CFG, tmp_path, "detect", _ClipBackend(), [S1], [S1], {"detect": "aaaa0000"}, done, outputs
+        )
+        assert outputs == {"clip_s1": {"wall_s": 0.7}}

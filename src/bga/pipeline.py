@@ -30,7 +30,7 @@ import numpy as np
 from bga import registry
 from bga.codehash import source_hash
 from bga.config import LAYERS, RunConfig
-from bga.paths import ROOT, write_atomic
+from bga.paths import write_atomic
 from bga.stage import Backend, FrameReader, Sequence
 
 log = logging.getLogger("bga")
@@ -48,13 +48,7 @@ def git_commit() -> str:
 
     """
     try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],  # noqa: S607  # git from PATH
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
-        return proc.stdout.strip()
+        return subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()  # noqa: S607  # git from PATH on purpose
     except OSError:
         return ""
 
@@ -291,6 +285,11 @@ def _load_upstreams(cfg: RunConfig, runs: Path, seq: Sequence, layer: str) -> di
     return {u: load_output(cfg, runs, seq, u, arrays=True) for u in LAYERS[layer] if u in cfg.layers and u != "shots"}
 
 
+def _meta_fields(out: dict) -> dict:
+    """Keep only the timing and remote-cost fields :func:`sequence_record` reads, freeing arrays and frames."""
+    return {k: out[k] for k in ("wall_s", "remote") if k in out}
+
+
 def _run_local_sequences(
     cfg: RunConfig,
     runs: Path,
@@ -313,7 +312,7 @@ def _run_local_sequences(
             read.close()
         rdir = run_dirs.setdefault(seq.clip, cfg.run_dir(runs, seq.clip, layer))
         write_output(rdir / f"{seq.name}.json", out)
-        outputs[seq.name] = out
+        outputs[seq.name] = _meta_fields(out)
         done.append(seq)
         log.info("  %s: %.1f s", seq.name, out["wall_s"])
 
@@ -351,7 +350,7 @@ def _run_local_clips(
             out = outs[seq.name]
             out.setdefault("wall_s", wall)
             write_output(rdir / f"{seq.name}.json", out)
-            outputs[seq.name] = out
+            outputs[seq.name] = _meta_fields(out)
             done.append(seq)
         log.info("  %s (%d shots): %.1f s", clip, len(clip_seqs), wall)
 
@@ -490,7 +489,7 @@ def _run_remote(cfg: RunConfig, runs: Path, layer: str, todo: list[Sequence], gp
     def keep(i: int, out: dict) -> None:
         seq = todo[i]
         write_output(clip_dirs[seq.clip] / f"{seq.name}.json", out)
-        outputs[seq.name] = out
+        outputs[seq.name] = _meta_fields(out)
         done.append(seq)
 
     try:

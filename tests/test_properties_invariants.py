@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import math
 import sys
 import tempfile
@@ -77,7 +78,7 @@ def _viterbi_bruteforce(
                 if s is None:
                     tr = none_stay_b if sp_id is None else -drop_p
                 elif sp_id is None:
-                    tr = 0.0
+                    tr = -drop_p
                 elif sp_id == s:
                     tr = stay_b
                 else:
@@ -94,6 +95,36 @@ def _viterbi_bruteforce(
         holders[frames[t_idx]] = best_s
         best_s = back_list[t_idx][best_s]
     return holders
+
+
+def _path_score(
+    holders: dict[int, int | None],
+    frames: list[int],
+    det_frames: dict[str, list[list]],
+    tracks_by_f: dict[int, list[tuple[int, list[float], str]]],
+    teams: dict[int, str],
+    ball_px: dict[int, list[float] | None],
+    ball_conf: dict[int, float],
+    params: dict[str, float],
+) -> float:
+    """Log-score of one holder sequence under the possession model, so MAP paths compare up to ties."""
+    from bga.ball.fused import _possession_emissions
+
+    def transition(prev: int | None, cur: int | None) -> float:
+        if prev is None and cur is None:
+            return float(params["poss_none_stay_bonus"])
+        if prev is None or cur is None:
+            return -float(params["poss_drop_penalty"])
+        return float(params["poss_stay_bonus"]) if prev == cur else -float(params["poss_switch_penalty"])
+
+    emissions = [
+        _possession_emissions(
+            det_frames.get(str(f), []), tracks_by_f.get(f, []), teams, ball_px.get(f), ball_conf.get(f, 0.0), params
+        )[holders[f]]
+        for f in frames
+    ]
+    moves = [transition(holders[a], holders[b]) for a, b in itertools.pairwise(frames)]
+    return math.fsum(emissions) + math.fsum(moves)
 
 
 def _oracle_pack_check(frames: list[int], holders_vals: list[int | None], det_vals: list[bool]) -> None:
@@ -135,6 +166,35 @@ def _check_type_checking_hash_invariance() -> None:
                 if m == "_tmp_tc_pkg" or m.startswith("_tmp_tc_pkg."):
                     sys.modules.pop(m, None)
             sys.path.remove(td)
+
+
+def _write_temp_gold_project(root: Path) -> dict:
+    seq_dir = root / "gold/v0/clip1_s1"
+    seq_dir.mkdir(parents=True)
+    (root / "gold/v0/manifest.json").write_text(
+        json.dumps({"stride": 5, "sequences": [{"name": "clip1_s1", "clip": "clip1", "shot": 1, "held_out": False}]})
+    )
+    (seq_dir / "seqinfo.ini").write_text("[Sequence]\nsourceFrameRate = 50.0\n")
+    (seq_dir / "frames.txt").write_text("0 5")
+    labels_dir = root / "labels"
+    labels_dir.mkdir(parents=True)
+    (labels_dir / "clip1.json").write_text(json.dumps({"clip": "v.mp4", "meta": {}}))
+    return {"backend": "gold", "params": {"root": str(root / "gold"), "labels": str(labels_dir)}}
+
+
+def _identity_upstream_sample() -> tuple[Sequence, dict]:
+    seq = Sequence("s", "c", "v.mp4", 1, [0], 50.0)
+    up = {
+        "track": {"frames": {"0": [[1, 0, 0, 10, 20, 0.9, "referee", 0], [2, 20, 0, 30, 20, 0.9, "player", 1]]}},
+        "link": {"frames": {"0": [[1, 0, 0, 10, 20, 0.9, "referee", 0]]}, "ids": {"2": 2}},
+        "team": {"frames": {"0": ["ref", "home"]}},
+        "numbers": {
+            "log": [[0, 1, "7"], [0, 2, "23"], [0, 2, "23"], [0, 2, "23"]],
+            "classes": [UNREADABLE, "7", "23"],
+            "arrays": {"probs": np.tile([0.05, 0.9, 0.05], (4, 1))},
+        },
+    }
+    return (seq, up)
 
 
 class TestSympyAlgebraicProofs:
@@ -216,16 +276,25 @@ class TestSympyAlgebraicProofs:
         assert sp.simplify((held + in_flight) - det - b) == 0
 
 
-class TestStep2Through4CounterexampleProperties:
-    """Hypothesis properties directly asserting every Step 2-4 counterexample stays closed."""
+class TestSecurityOversightInvariants:
+    """Counterexample invariants for ``scripts.check_pr_oversight``."""
 
     @CFG_FAST
     @given(suffix=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=8))
-    def test_security_oversight_spoof_and_disable_counterexamples(self, suffix: str) -> None:
+    def test_spoofed_dev_null_hunk_does_not_mask_suppression(self, suffix: str) -> None:
         patch = (
             "diff --git a/src/real.py b/src/real.py\n"
             "--- a/src/real.py\n+++ b/src/real.py\n@@ -1,0 +1,2 @@\n"
             f"+x = '+++ /dev/null'\n+y = 1  # {'no' + 'qa: S603'}\n"
+        )
+        rep = check_pr_oversight.analyze_diff("M\tsrc/real.py", patch, suffix)
+        assert rep.needs_oversight
+        assert len(rep.suppressions) == 1
+
+    @CFG_FAST
+    @given(suffix=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=8))
+    def test_ruff_disable_and_non_py_suppressions_trigger_oversight(self, suffix: str) -> None:
+        patch = (
             "diff --git a/src/a.pyi b/src/a.pyi\n"
             f"--- a/src/a.pyi\n+++ b/src/a.pyi\n@@ -1,1 +1,1 @@\n+x: int  # {'nosem' + 'grep'}\n"
             "diff --git a/tools/a.js b/tools/a.js\n"
@@ -235,21 +304,43 @@ class TestStep2Through4CounterexampleProperties:
         )
         rep = check_pr_oversight.analyze_diff("M\t.github/CODEOWNERS\nM\tsrc/a.pyi", patch, suffix)
         assert rep.needs_oversight
-        assert len(rep.suppressions) == 4
+        assert len(rep.suppressions) == 3
 
-    @CFG_FAST
-    @given(bad_id=st.sampled_from(["12abc", "", "12 34"]))
-    def test_agent_identity_guards(self, bad_id: str) -> None:
+
+class TestAgentIdentityInvariants:
+    """Counterexample invariants for ``scripts.agent_identity``."""
+
+    def test_write_secret_file_enforces_0600_mode(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sec_p = Path(td) / "sub" / "secret.pem"
             agent_identity.write_secret_file(sec_p, "SECRET")
             assert (sec_p.stat().st_mode & 0o777) == 0o600
+
+    def test_read_cached_token_rejects_non_dict_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
             cache = Path(td) / "tok.json"
             cache.write_text("[1, 2, 3]")
             assert agent_identity._read_cached_token(cache, "1", "2", 0.0) is None
-            assert not bad_id.isdigit()
 
-    def test_gold_leakage_symlink_case_and_keyframes_video(self) -> None:
+    @CFG_FAST
+    @given(bad_id=st.sampled_from(["12abc", "abc", "12 34"]))
+    def test_load_app_credentials_rejects_non_digit_installation_id(self, bad_id: str) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "BGA_GITHUB_BOT_SLUG": "tko-agent",
+                "BGA_GITHUB_BOT_USER_ID": "12345",
+                "BGA_GITHUB_APP_ID": "99",
+                "BGA_GITHUB_INSTALLATION_ID": bad_id,
+                "BGA_GITHUB_APP_PEM": str(Path(td) / "missing.pem"),
+            }
+            with pytest.raises(RuntimeError, match="BGA_GITHUB_INSTALLATION_ID"):
+                agent_identity.load_app_credentials(env_file=Path(td) / "none.env", environ=env)
+
+
+class TestGoldLeakageInvariants:
+    """Counterexample invariants for ``bga.train.leakage``."""
+
+    def test_keyframes_video_case_insensitive_collision_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gold_json = Path(td) / "gold.json"
             gold_json.write_text(
@@ -260,61 +351,84 @@ class TestStep2Through4CounterexampleProperties:
             with pytest.raises(ValueError, match="gold"):
                 assert_no_gold(clips, gold_json=gold_json)
 
-    def test_config_stage_codehash_and_pipeline_guards(self) -> None:
+
+class TestCorePipelineInvariants:
+    """Counterexample invariants for config, stage, codehash, and pipeline."""
+
+    def test_empty_layers_run_config_rejected(self) -> None:
         with pytest.raises(ValidationError):
             RunConfig(name="empty", layers={})
-        with mock.patch(
-            "cv2.VideoCapture",
-            return_value=mock.MagicMock(grab=lambda: True, read=lambda: (True, np.zeros((2, 2, 3), np.uint8))),
-        ):
+
+    def test_frame_reader_negative_index_raises(self) -> None:
+        with mock.patch("cv2.VideoCapture", autospec=True) as cap_cls:
+            cap_cls.return_value.grab.return_value = True
+            cap_cls.return_value.read.return_value = (True, np.zeros((2, 2, 3), np.uint8))
             r = FrameReader("v.mp4", cache=0)
             with pytest.raises(IndexError):
                 r(-1)
             r.close()
+
+    def test_source_hash_ignores_type_checking_only_import(self) -> None:
         _check_type_checking_hash_invariance()
-        cfg = RunConfig(
-            name="c",
-            layers={
-                "shots": {"backend": "gold"},
-                "detect": {"backend": "rfdetr_torch"},
-                "team": {"backend": "siglip_kmeans"},
-                "track": {"backend": "bytetrack"},
-                "numbers": {"backend": "parseq"},
-                "link": {"backend": "greedy"},
-                "identity": {"backend": "game"},
-            },
-        )
-        with (
-            tempfile.TemporaryDirectory() as td,
-            mock.patch("bga.pipeline.sequences", return_value=[Sequence("clip1_s1", "clip1", "v.mp4", 0, [0], 25.0)]),
-            pytest.raises(ValueError, match="clip"),
-        ):
-            run_pipeline(cfg, runs=Path(td), layers=["identity"], remote="modal", remote_layers=["identity"])
+
+    def test_clip_scoped_backend_rejects_remote(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = RunConfig(
+                name="c",
+                layers={
+                    "shots": _write_temp_gold_project(root),
+                    "detect": {"backend": "rfdetr_torch"},
+                    "team": {"backend": "siglip_kmeans"},
+                    "track": {"backend": "bytetrack"},
+                    "numbers": {"backend": "parseq"},
+                    "link": {"backend": "greedy"},
+                    "identity": {"backend": "game"},
+                },
+            )
+            with pytest.raises(ValueError, match="clip"):
+                run_pipeline(cfg, runs=root / "runs", layers=["identity"], remote="modal", remote_layers=["identity"])
+
+
+class TestGeometryInvariants:
+    """Counterexample invariants for court projection, mask, and smoothing."""
 
     @CFG_FAST
     @given(scale=st.floats(min_value=1.0, max_value=1e12, allow_nan=False, allow_infinity=False))
-    def test_geometry_scale_overflow_and_smooth_warnings(self, scale: float) -> None:
+    def test_project_invariant_to_homography_sign_and_scale(self, scale: float) -> None:
         hom = np.array([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, -1.0]]) * scale
         out = project(hom, np.array([[10.0, 20.0]]))
         np.testing.assert_allclose(out, [[-100.0, -200.0]], rtol=1e-9)
-        assert not np.any(
-            np.isinf(
-                project(np.array([[1e308, 0.0, 0.0], [0.0, 1e308, 0.0], [0.0, 0.0, 1.0]]), np.array([[10.0, 10.0]]))
-            )
-        )
+
+    def test_project_large_scale_avoids_inf(self) -> None:
+        huge = np.array([[1e308, 0.0, 0.0], [0.0, 1e308, 0.0], [0.0, 0.0, 1.0]])
+        assert not np.any(np.isinf(project(huge, np.array([[10.0, 10.0]]))))
+
+    def test_court_mask_large_negative_margin_is_empty(self) -> None:
         assert not court_mask(np.eye(3), (20, 20), margin_cm=-2000.0).any()
+
+    def test_smooth_homographies_all_none_avoids_nan_slice_warning(self) -> None:
         _assert_smooth_warning_free([0, 5, 10], {"0": None, "5": None, "10": None})
 
-    def test_link_split_same_raw_tid_and_zero_emb_guards(self) -> None:
+
+class TestLinkInvariants:
+    """Counterexample invariants for ``bga.link.greedy``."""
+
+    def test_join_cost_blocks_same_raw_tid(self) -> None:
         lp = LinkParams(max_gap_s=2.0, max_cost=0.3, max_speed_mps=None, court_slack_m=1.0, step_s=0.1)
         a = Tracklet(1, 0, 5, "home", tail=np.array([1.0, 0.0]), number="7", raw_tid=1)
         b = Tracklet(9, 10, 15, "home", head=np.array([0.0, 1.0]), number="7", raw_tid=1)
         assert join_cost(a, b, lp) is None
-        zeros = np.zeros((8, 4), dtype=np.float32)
-        assert split_points(zeros, window=2, max_cost=0.5) == []
-        assert split_points(zeros, window=0, max_cost=0.5) == []
+
+    @pytest.mark.parametrize("window", [2, 0])
+    def test_split_points_zero_embeddings_returns_empty(self, window: int) -> None:
+        assert split_points(np.zeros((8, 4), dtype=np.float32), window=window, max_cost=0.5) == []
+
+    def test_chain_numbers_empty_team_disables_one_owner(self) -> None:
         ts = [Tracklet(1, 0, 5, "", number="5", rows=[(0, [])] * 3), Tracklet(2, 0, 5, "", number="5")]
         assert chain_numbers(ts, {}, one_owner=True) == {1: "5", 2: "5"}
+
+    def test_greedy_link_tracks_dropped_over_cap(self) -> None:
         seq = Sequence("s", "c", "v.mp4", 1, [0, 1], 10.0)
         up = {
             "track": {
@@ -327,25 +441,30 @@ class TestStep2Through4CounterexampleProperties:
         }
         assert GreedyLink({"max_per_team": 1}).run(seq, up, None)["dropped_over_cap"] == 1
 
-    def test_identity_cap_drop_unreadable_ref_and_game_classes(self) -> None:
-        seq = Sequence("s", "c", "v.mp4", 1, [0], 50.0)
-        up = {
-            "track": {"frames": {"0": [[1, 0, 0, 10, 20, 0.9, "referee", 0], [2, 20, 0, 30, 20, 0.9, "player", 1]]}},
-            "link": {"frames": {"0": [[1, 0, 0, 10, 20, 0.9, "referee", 0]]}, "ids": {"2": 2}},
-            "team": {"frames": {"0": ["ref", "home"]}},
-            "numbers": {
-                "log": [[0, 1, "7"], [0, 2, "23"], [0, 2, "23"], [0, 2, "23"]],
-                "classes": [UNREADABLE, "7", "23"],
-                "arrays": {"probs": np.tile([0.05, 0.9, 0.05], (4, 1))},
-            },
-        }
+
+class TestIdentityInvariants:
+    """Counterexample invariants for ``bga.identity``."""
+
+    def test_collect_track_evidence_keeps_referee_team(self) -> None:
+        seq, up = _identity_upstream_sample()
         evs, _ = collect_track_evidence(seq, up)
         assert [e.tid for e in evs] == [1]
         assert evs[0].team == "ref"
+
+    def test_consecutive_identity_abstains_on_referees(self) -> None:
+        seq, up = _identity_upstream_sample()
         assert ConsecutiveIdentity({"roster": False, "n_consecutive": 1}).run(seq, up, None)["numbers"][str(1)] is None
+
+    def test_logprob_identity_abstains_on_referees(self) -> None:
+        seq, up = _identity_upstream_sample()
         assert RosterLogprobIdentity({"roster": False, "margin": 0.1}).run(seq, up, None)["numbers"][str(1)] is None
+
+    def test_roster_logprob_scores_and_margins_consistent(self) -> None:
         assert "7" in roster_logprob_scores([np.array([0.1, 0.8, 0.1])], {UNREADABLE, "7"}, (UNREADABLE, "7", "23"))
         assert number_margins({UNREADABLE: -4.0, "7": -0.5})["7"] == pytest.approx(3.5)
+
+    def test_game_identity_tolerates_empty_shot(self) -> None:
+        seq, up = _identity_upstream_sample()
         gi = GameIdentity({"roster": False, "margin": 1.0}).run_clip(
             [seq, Sequence("s2", "c", "v.mp4", 2, [0], 50.0)],
             {
@@ -360,15 +479,22 @@ class TestStep2Through4CounterexampleProperties:
         )
         assert set(gi) == {"s", "s2"}
 
-    def test_numbers_dedup_confirm_and_tiebreak_invariants(self) -> None:
+
+class TestNumbersInvariants:
+    """Counterexample invariants for ``bga.numbers.base``."""
+
+    def test_confirm_consecutive_requires_positive_n(self) -> None:
         with pytest.raises(ValueError, match="n"):
             confirm_consecutive(["7"], 0)
-        assert confirm_consecutive(["7", "", "  ", "7"], 2) == "7"
-        assert roster_choice(CropRead("8", {"3": 0.4, "8": 0.4, UNREADABLE: 0.1, "nan": float("nan")}), {"3", "8"}) == (
-            "3",
-            0.444444,
-        )
 
+    def test_confirm_consecutive_skips_empty_reads(self) -> None:
+        assert confirm_consecutive(["7", "", "  ", "7"], 2) == "7"
+
+    def test_roster_choice_filters_nan_and_breaks_ties_deterministically(self) -> None:
+        got = roster_choice(CropRead("8", {"3": 0.4, "8": 0.4, UNREADABLE: 0.1, "nan": float("nan")}), {"3", "8"})
+        assert got == ("3", 0.444444)
+
+    def test_frame_crops_deduplicates_duplicate_number_boxes(self) -> None:
         class _Stub(TrackNumbers):
             def read_crop(self, crop: np.ndarray) -> str | None:
                 return "7"
@@ -384,33 +510,74 @@ class TestStep2Through4CounterexampleProperties:
         assert len(ids) == 1
         assert len(crops) == 1
 
+
+class TestBallInvariants:
+    """Counterexample invariants for ``bga.ball``."""
+
     @CFG_FAST
     @given(
-        seed=st.integers(min_value=0, max_value=50),
         holders_vals=st.lists(st.sampled_from([None, 1, 2]), min_size=4, max_size=4),
         det_vals=st.lists(st.booleans(), min_size=4, max_size=4),
     )
-    def test_ball_viterbi_oracle_and_shot_invariants(
-        self, seed: int, holders_vals: list[int | None], det_vals: list[bool]
-    ) -> None:
+    def test_pack_output_frame_count_bounds(self, holders_vals: list[int | None], det_vals: list[bool]) -> None:
         _oracle_pack_check([0, 5, 10, 15], holders_vals, det_vals)
-        rng = np.random.default_rng(seed)
+
+    @CFG_FAST
+    @given(
+        det_confs=st.lists(
+            st.one_of(st.none(), st.floats(min_value=0.0, max_value=0.95, allow_nan=False, allow_infinity=False)),
+            min_size=5,
+            max_size=5,
+        ),
+        ball_xs=st.lists(
+            st.one_of(st.none(), st.floats(min_value=10.0, max_value=150.0, allow_nan=False, allow_infinity=False)),
+            min_size=5,
+            max_size=5,
+        ),
+    )
+    def test_viterbi_fast_matches_bruteforce_oracle(
+        self, det_confs: list[float | None], ball_xs: list[float | None]
+    ) -> None:
         frames = [0, 5, 10, 15, 20]
         tracks_by_f = {
             f: [(1, [10.0, 10.0, 50.0, 90.0], "player"), (2, [100.0, 10.0, 140.0, 90.0], "player")] for f in frames
         }
         det_frames = {
-            str(f): [[12.0, 12.0, 48.0, 88.0, float(rng.uniform(0.2, 0.9)), "player-in-possession"]] for f in frames
+            str(f): ([[12.0, 12.0, 48.0, 88.0, c, "player-in-possession"]] if c is not None else [])
+            for f, c in zip(frames, det_confs, strict=True)
         }
-        ball_px = {f: [float(rng.uniform(10.0, 150.0)), 40.0] for f in frames}
-        ball_conf = dict.fromkeys(frames, 0.7)
+        ball_px = {f: ([x, 40.0] if x is not None else None) for f, x in zip(frames, ball_xs, strict=True)}
+        ball_conf = {f: (0.7 if x is not None else 0.0) for f, x in zip(frames, ball_xs, strict=True)}
         fast = _track_possession(
             frames, det_frames, tracks_by_f, {1: "home", 2: "away"}, ball_px, ball_conf, FusedBall.defaults
         )
         brute = _viterbi_bruteforce(
             frames, det_frames, tracks_by_f, {1: "home", 2: "away"}, ball_px, ball_conf, FusedBall.defaults, None
         )
+        args = (frames, det_frames, tracks_by_f, {1: "home", 2: "away"}, ball_px, ball_conf, FusedBall.defaults)
+        assert _path_score(fast, *args) == pytest.approx(_path_score(brute, *args), abs=1e-9)
+
+    def test_viterbi_starts_unheld_and_transitions_to_player(self) -> None:
+        frames = [0, 5, 10, 15]
+        tracks_by_f = {f: [(1, [10.0, 10.0, 50.0, 90.0], "player")] for f in frames}
+        det_frames = {
+            "0": [],
+            **{str(f): [[10.0, 10.0, 50.0, 90.0, 0.95, "player-in-possession"]] for f in (5, 10, 15)},
+        }
+        ball_px = {0: None, **{f: [30.0, 50.0] for f in (5, 10, 15)}}
+        ball_conf = {0: 0.0, **dict.fromkeys((5, 10, 15), 0.95)}
+        none_bonus = {0: 5.0}
+        fast = _track_possession(
+            frames, det_frames, tracks_by_f, {1: "home"}, ball_px, ball_conf, FusedBall.defaults, none_bonus
+        )
+        brute = _viterbi_bruteforce(
+            frames, det_frames, tracks_by_f, {1: "home"}, ball_px, ball_conf, FusedBall.defaults, none_bonus
+        )
         assert fast == brute
+        assert fast[0] is None
+        assert fast[5] == 1
+
+    def test_classify_shot_outcome_clamps_high_ndy_bounce_as_missed(self) -> None:
         st_shot = BallTrackState(
             [0, 5],
             {0: [500.0, 180.0], 5: [500.0, 300.0]},
@@ -423,7 +590,11 @@ class TestStep2Through4CounterexampleProperties:
             st_shot, 0, [(0.0, -1.0, 1.0), (0.0, 5.0, 5.0)], {}, FusedBall.defaults, 10.0
         )
         assert outcome == "missed"
+
+    def test_scene_motion_m_rejects_boundary_gap(self) -> None:
         assert _scene_motion_m({1: {88: (0.0, 0.0)}, 2: {88: (5.0, 5.0)}}, 90, 90, 10, 2) is None
+
+    def test_detect_shots_backcourt_target_basket_scores_three(self) -> None:
         s_frames = [0, 5, 10, 15, 20]
         shots, _ = _detect_shots(
             Sequence("s", "c", "v.mp4", 1, s_frames, 50.0),
