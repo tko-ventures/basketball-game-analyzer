@@ -108,6 +108,25 @@ def collect_rows(frames: list[int], tracks: dict) -> dict[int, list[Row]]:
     return out
 
 
+def _split_slice(c: np.ndarray, lo: int, hi: int, window: int, max_cost: float) -> list[tuple[int, float]]:
+    if hi - lo < 2 * window:
+        return []
+    idx = np.arange(lo + window, hi - window + 1)
+    before, after = c[idx] - c[idx - window], c[idx + window] - c[idx]
+    before = before / np.linalg.norm(before, axis=1, keepdims=True).clip(min=1e-9)
+    after = after / np.linalg.norm(after, axis=1, keepdims=True).clip(min=1e-9)
+    d = 1.0 - (before * after).sum(axis=1)
+    best = int(np.argmax(d))
+    if d[best] <= max_cost:
+        return []
+    i = int(idx[best])
+    return [
+        *_split_slice(c, lo, i, window, max_cost),
+        (i, round(float(d[best]), 4)),
+        *_split_slice(c, i, hi, window, max_cost),
+    ]
+
+
 def split_points(vecs: np.ndarray, window: int, max_cost: float) -> list[tuple[int, float]]:
     """Find where a sequence of embeddings changes look: the peaks of the before/after mean distance above a cost.
 
@@ -134,18 +153,7 @@ def split_points(vecs: np.ndarray, window: int, max_cost: float) -> list[tuple[i
     if n < 2 * window:
         return []
     c = np.cumsum(np.vstack([np.zeros((1, vecs.shape[1])), vecs]), axis=0)
-    idx = np.arange(window, n - window + 1)
-    before, after = c[idx] - c[idx - window], c[idx + window] - c[idx]
-    before /= np.linalg.norm(before, axis=1, keepdims=True).clip(min=1e-9)
-    after /= np.linalg.norm(after, axis=1, keepdims=True).clip(min=1e-9)
-    d = 1.0 - (before * after).sum(axis=1)
-    best = int(np.argmax(d))
-    if d[best] <= max_cost:
-        return []
-    i = int(idx[best])
-    left = split_points(vecs[:i], window, max_cost)
-    right = [(j + i, dj) for j, dj in split_points(vecs[i:], window, max_cost)]
-    return [*left, (i, round(float(d[best]), 4)), *right]
+    return _split_slice(c, 0, n, window, max_cost)
 
 
 def describe(tid: int, rows: list[Row], upstream: dict, vec_of: dict, ends: int) -> Tracklet:
@@ -205,7 +213,8 @@ def embeddings_by_box(upstream: dict) -> dict[tuple[int, int], np.ndarray]:
     emb = (app.get("arrays") or {}).get("embeddings")
     if emb is None or not len(emb):
         return {}
-    return {box: emb[row].astype(np.float32) for box, row in box_rows(app).items()}
+    emb_f32 = np.asarray(emb, dtype=np.float32)
+    return {box: emb_f32[row] for box, row in box_rows(app).items()}
 
 
 def split_rows(rows: list[Row], vec_of: dict, window: int, max_cost: float | None) -> list[tuple[list[Row], float]]:
@@ -259,6 +268,9 @@ def number_of(tid: int, rows: list[Row], numbers: dict, whole: bool) -> str | No
     if value is None or whole:
         return value
     frames = {f for _, f, _ in rows}
+    entries = numbers.get("_log_by_tid", {}).get(tid) if "_log_by_tid" in numbers else None
+    if entries is not None:
+        return value if any(f in frames and v == value for f, v in entries) else None
     return value if any(f in frames and t == tid and v == value for f, t, v in numbers.get("log", [])) else None
 
 
@@ -283,7 +295,11 @@ def roster_number(tid: int, rows: list[Row], numbers: dict, allowed: set[str], n
 
     """
     frames = {f for _, f, _ in rows}
-    reads = [v if v in allowed else None for f, t, v in numbers.get("log", []) if t == tid and f in frames]
+    entries = numbers.get("_log_by_tid", {}).get(tid) if "_log_by_tid" in numbers else None
+    if entries is not None:
+        reads = [v if v in allowed else None for f, v in entries if f in frames]
+    else:
+        reads = [v if v in allowed else None for f, t, v in numbers.get("log", []) if t == tid and f in frames]
     return confirm_consecutive(reads, n)
 
 
@@ -330,7 +346,11 @@ def build_tracklets(
 
     """
     vec_of = embeddings_by_box(upstream)
-    numbers = upstream.get("numbers") or {}
+    raw_numbers = upstream.get("numbers") or {}
+    log_by_tid: dict[int, list[tuple[int, str | None]]] = {}
+    for f, tid_entry, val in raw_numbers.get("log", []):
+        log_by_tid.setdefault(tid_entry, []).append((f, val))
+    numbers = {**raw_numbers, "_log_by_tid": log_by_tid} if log_by_tid else raw_numbers
     by_id = collect_rows(frames, upstream["track"]["frames"])
     next_id = max(by_id, default=0) + 1
     out, cuts = [], []
@@ -406,6 +426,31 @@ def join_cost(a: Tracklet, b: Tracklet, lp: LinkParams) -> float | None:
     return cost if cost <= lp.max_cost else None
 
 
+def _find_root(parent: dict[int, int], x: int) -> int:
+    while parent[x] != x:
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    return x
+
+
+def _candidate_pairs(tracklets: list[Tracklet], lp: LinkParams) -> list[tuple[float, int, int]]:
+    by_team: dict[str, list[Tracklet]] = {}
+    for t in tracklets:
+        if t.team:
+            by_team.setdefault(t.team, []).append(t)
+    max_steps = int(lp.max_gap_s / lp.step_s) + 1 if lp.step_s > 0 else None
+    pairs: list[tuple[float, int, int]] = []
+    for team_ts in by_team.values():
+        ordered = sorted(team_ts, key=lambda t: (t.first, t.tid))
+        for i, a in enumerate(ordered):
+            for b in ordered[i + 1 :]:
+                if max_steps is not None and b.first - a.last > max_steps:
+                    break
+                if (c := join_cost(a, b, lp)) is not None:
+                    pairs.append((c, a.tid, b.tid))
+    return pairs
+
+
 def greedy_links(tracklets: list[Tracklet], lp: LinkParams) -> list[tuple[int, int, float]]:
     """Choose joins cheapest first, each tracklet keeping at most one successor and one predecessor.
 
@@ -428,19 +473,19 @@ def greedy_links(tracklets: list[Tracklet], lp: LinkParams) -> list[tuple[int, i
         [(1, 2, 0.15)]
 
     """
-    pairs = [(c, a.tid, b.tid) for a in tracklets for b in tracklets if (c := join_cost(a, b, lp)) is not None]
-    chain = {t.tid: t.tid for t in tracklets}
+    pairs = _candidate_pairs(tracklets, lp)
+    parent = {t.tid: t.tid for t in tracklets}
     number = {t.tid: t.number for t in tracklets}
     has_next, has_prev, out = set(), set(), []
     for c, a, b in sorted(pairs):
-        ca, cb = chain[a], chain[b]
+        ca, cb = _find_root(parent, a), _find_root(parent, b)
         if a in has_next or b in has_prev or (number[ca] and number[cb] and number[ca] != number[cb]):
             continue
         has_next.add(a)
         has_prev.add(b)
         out.append((a, b, round(c, 4)))
         number[ca] = number[ca] or number[cb]
-        chain.update({t: ca for t, k in chain.items() if k == cb})
+        parent[cb] = ca
     return out
 
 
@@ -459,12 +504,23 @@ def chain_ids(links: list[tuple[int, int, float]]) -> dict[int, int]:
 
     """
     prev = {b: a for a, b, _ in links}
-    out = {}
+    memo: dict[int, int] = {}
+    out: dict[int, int] = {}
     for a, b, _ in links:
         for t in (a, b):
-            root = t
-            while root in prev:
-                root = prev[root]
+            if t in out:
+                continue
+            cur = t
+            path: list[int] = []
+            seen: set[int] = set()
+            while cur in prev and cur not in memo and cur not in seen:
+                seen.add(cur)
+                path.append(cur)
+                cur = prev[cur]
+            root = memo.get(cur, cur)
+            for node in path:
+                memo[node] = root
+            memo[t] = root
             out[t] = root
     return out
 

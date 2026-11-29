@@ -91,24 +91,28 @@ class GameIdentity(BaseBackend):
             side_tracks, confirmed, max_dist=self.p["max_dist"], linkage=self.p["linkage"]
         )
         cluster_margins: dict[int, dict[str, float]] = {}
+        seq_clusters: dict[str, dict[int, list[int]]] = {}
         for cid, members in enumerate(clusters):
             pooled = [p for i in members for p in side_tracks[i].probs]
             _, cluster_margins[cid] = self._vote(pooled, roster, classes)
             label = f"{side}_{cid}"
             for i in members:
-                out[side_tracks[i].seq]["clusters"][str(side_tracks[i].tid)] = label
+                tr = side_tracks[i]
+                out[tr.seq]["clusters"][str(tr.tid)] = label
+                seq_clusters.setdefault(tr.seq, {}).setdefault(cid, []).append(tr.tid)
         cands = sorted(roster) if roster else [c for c in classes if c != UNREADABLE]
         for seq in seqs:
-            present = [cid for cid, ms in enumerate(clusters) if any(side_tracks[i].seq == seq.name for i in ms)]
-            if not present:
+            by_cid = seq_clusters.get(seq.name)
+            if not by_cid:
                 continue
+            present = list(by_cid)
             assigned, conflicts = assign_rows_lsa(present, cluster_margins, cands, self.p["margin"], team=side)
             out[seq.name]["conflicts"].extend(conflicts)
-            for cid in present:
+            seq_nums = out[seq.name]["numbers"]
+            for cid, tids in by_cid.items():
                 num = assigned[cid]
-                for i in clusters[cid]:
-                    if side_tracks[i].seq == seq.name:
-                        out[seq.name]["numbers"][str(side_tracks[i].tid)] = num
+                for tid in tids:
+                    seq_nums[str(tid)] = num
         for sp in splits:
             for seq_name in dict.fromkeys(name for name, _ in sp["tracks"]):
                 if seq_name in out:

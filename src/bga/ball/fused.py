@@ -28,7 +28,6 @@ from bga.ball.base import (
     interpolate_ball_2d,
     is_referee_track,
     last_holder_before,
-    match_box_to_track,
     nearest_basket,
     pack_output,
     point_to_box_dist,
@@ -248,6 +247,9 @@ def _ball_node_score(
     teams: dict[int, str],
     params: dict[str, Any],
     rim: list[float] | None = None,
+    *,
+    pip_boxes: list[list[Any]] | None = None,
+    player_boxes: list[list[float]] | None = None,
 ) -> float:
     """Unary score for a candidate ball detection: confidence + possession/player proximity + rim context.
 
@@ -264,12 +266,14 @@ def _ball_node_score(
         reach = float(params.get("ball_rim_bonus_rw", 1.5))
         if nd <= reach:
             score += rim_bonus * (1.0 - nd / reach)
-    pip_boxes = [b for b in boxes if b[5] == "player-in-possession" and float(b[4]) >= 0.15]
+    if pip_boxes is None:
+        pip_boxes = [b for b in boxes if b[5] == "player-in-possession" and float(b[4]) >= 0.15]
     if pip_boxes:
         d_pip = min(point_to_box_dist(bx, by, b[:4]) for b in pip_boxes)
         if d_pip <= 45.0:
             score += float(params["ball_pip_bonus"]) * (1.0 - d_pip / 45.0)
-    player_boxes = [xyxy for tid, xyxy, cls in tracks if not is_referee_track(tid, cls, teams)]
+    if player_boxes is None:
+        player_boxes = [xyxy for tid, xyxy, cls in tracks if not is_referee_track(tid, cls, teams)]
     if player_boxes and min(point_to_box_dist(bx, by, xyxy) for xyxy in player_boxes) <= 25.0:
         score += 0.08
     return score
@@ -282,16 +286,21 @@ def _best_ball_predecessor(
     eff_fps: float,
     params: dict[str, Any],
     fallback: tuple[float, int],
+    *,
+    cfg_vals: tuple[int, float, float, float, float, float] | None = None,
 ) -> tuple[float, int]:
     """Scan nodes within ``ball_max_gap_s`` before ``i`` and return the highest-scoring predecessor."""
     best_val, best_j = fallback
-    max_gap = max(1, round(float(params["ball_max_gap_s"]) * eff_fps))
-    step_s = 1.0 / max(eff_fps, 1e-6)
+    if cfg_vals is None:
+        max_gap = max(1, round(float(params["ball_max_gap_s"]) * eff_fps))
+        step_s = 1.0 / max(eff_fps, 1e-6)
+        max_speed = float(params["ball_max_speed_px_s"])
+        smooth_bonus = float(params["ball_smooth_bonus"])
+        jump_pen = float(params["ball_jump_penalty"])
+        gap_pen_s = float(params["ball_gap_penalty_s"])
+    else:
+        max_gap, step_s, max_speed, smooth_bonus, jump_pen, gap_pen_s = cfg_vals
     t1, x1, y1, _, sc1 = nodes[i]
-    max_speed = float(params["ball_max_speed_px_s"])
-    smooth_bonus = float(params["ball_smooth_bonus"])
-    jump_pen = float(params["ball_jump_penalty"])
-    gap_pen_s = float(params["ball_gap_penalty_s"])
     for j in range(i - 1, -1, -1):
         t0, x0, y0, _, _ = nodes[j]
         dt = t1 - t0
@@ -304,7 +313,7 @@ def _best_ball_predecessor(
         dist = math.hypot(x1 - x0, y1 - y0)
         trans = (
             smooth_bonus * (1.0 - dist / lim) - gap_pen_s * max(0.0, dt_s - step_s)
-            if dist <= lim
+            if dist <= lim and lim > 0.0
             else -jump_pen - gap_pen_s * dt_s
         )
         val = dp[j] + trans + sc1
@@ -331,11 +340,29 @@ def _track_ball(
 
     """
     nodes: list[tuple[int, float, float, float, float]] = []
+    rim_map = rims or {}
     for idx, f in enumerate(frames):
+        cands = candidates.get(f)
+        if not cands:
+            continue
         boxes = det_frames.get(str(f), [])
         tracks = tracks_by_f.get(f, [])
-        for bx, by, conf in candidates.get(f, []):
-            sc = _ball_node_score(bx, by, conf, boxes, tracks, teams, params, (rims or {}).get(f))
+        pip_boxes = [b for b in boxes if b[5] == "player-in-possession" and float(b[4]) >= 0.15]
+        player_boxes = [xyxy for tid, xyxy, cls in tracks if not is_referee_track(tid, cls, teams)]
+        rim = rim_map.get(f)
+        for bx, by, conf in cands:
+            sc = _ball_node_score(
+                bx,
+                by,
+                conf,
+                boxes,
+                tracks,
+                teams,
+                params,
+                rim,
+                pip_boxes=pip_boxes,
+                player_boxes=player_boxes,
+            )
             nodes.append((idx, bx, by, conf, sc))
 
     ball_px: dict[int, list[float] | None] = dict.fromkeys(frames)
@@ -344,6 +371,15 @@ def _track_ball(
         return ball_px, ball_conf
 
     max_gap = max(1, round(float(params["ball_max_gap_s"]) * eff_fps))
+    step_s = 1.0 / max(eff_fps, 1e-6)
+    cfg_vals = (
+        max_gap,
+        step_s,
+        float(params["ball_max_speed_px_s"]),
+        float(params["ball_smooth_bonus"]),
+        float(params["ball_jump_penalty"]),
+        float(params["ball_gap_penalty_s"]),
+    )
     dp = [0.0] * len(nodes)
     prev = [-1] * len(nodes)
     best_past_val = 0.0
@@ -354,7 +390,9 @@ def _track_ball(
             if dp[past_ptr] > best_past_val:
                 best_past_val, best_past_node = dp[past_ptr], past_ptr
             past_ptr += 1
-        best_val, best_j = _best_ball_predecessor(nodes, dp, i, eff_fps, params, (best_past_val + sc1, best_past_node))
+        best_val, best_j = _best_ball_predecessor(
+            nodes, dp, i, eff_fps, params, (best_past_val + sc1, best_past_node), cfg_vals=cfg_vals
+        )
         dp[i], prev[i] = best_val, best_j
 
     end_i = max(range(len(nodes)), key=dp.__getitem__)
@@ -371,6 +409,87 @@ def _track_ball(
     return ball_px, ball_conf
 
 
+def _best_two_players(dp_prev: dict[int | None, float]) -> tuple[tuple[float, int | None], tuple[float, int | None]]:
+    b1_v = b2_v = -math.inf
+    b1_s: int | None = None
+    b2_s: int | None = None
+    for s_prev, p_val in dp_prev.items():
+        if s_prev is None:
+            continue
+        if p_val > b1_v:
+            b2_v, b2_s = b1_v, b1_s
+            b1_v, b1_s = p_val, s_prev
+        elif p_val > b2_v:
+            b2_v, b2_s = p_val, s_prev
+    return (b1_v, b1_s), (b2_v, b2_s)
+
+
+def _pip_track_match(pbox: list[float], players: list[tuple[int, list[float]]], ovs: list[float]) -> int | None:
+    """Match one ``player-in-possession`` detection box to a player track by IoU or center distance."""
+    best_iou, best_tid = 0.0, None
+    for (tid, _), ov in zip(players, ovs, strict=True):
+        if ov > best_iou:
+            best_iou, best_tid = ov, tid
+    if best_tid is not None and best_iou >= 0.1:
+        return best_tid
+    if not players:
+        return None
+    cx, cy = (pbox[0] + pbox[2]) / 2.0, (pbox[1] + pbox[3]) / 2.0
+    best_d, near_tid = 55.0, None
+    for tid, xyxy in players:
+        d = math.hypot((xyxy[0] + xyxy[2]) / 2.0 - cx, (xyxy[1] + xyxy[3]) / 2.0 - cy)
+        if d < best_d:
+            best_d, near_tid = d, tid
+    return near_tid
+
+
+def _apply_pip_emissions(
+    scores: dict[int | None, float],
+    boxes: list[list[Any]],
+    players: list[tuple[int, list[float]]],
+    pip_min: float,
+    pip_w: float,
+) -> None:
+    """Add ``player-in-possession`` detection contributions into per-player emission scores."""
+    for b in boxes:
+        if b[5] != "player-in-possession" or float(b[4]) < pip_min:
+            continue
+        conf = float(b[4])
+        pbox = b[:4]
+        ovs = [bbox_iou(pbox, xyxy) for _, xyxy in players]
+        matched = _pip_track_match(pbox, players, ovs)
+        if matched is not None and matched in scores:
+            scores[matched] += pip_w * conf
+        for (tid, _), ov in zip(players, ovs, strict=True):
+            if ov >= 0.4 and tid != matched:
+                scores[tid] += 0.4 * pip_w * conf * ov
+
+
+def _apply_ball_proximity(
+    scores: dict[int | None, float],
+    players: list[tuple[int, list[float]]],
+    bpx: list[float],
+    bconf: float,
+    params: dict[str, Any],
+) -> None:
+    """Add ball-to-player proximity bonus/penalty and unheld flight bonus into ``scores``."""
+    max_r = float(params["ball_hold_radius_px"])
+    ball_w = float(params["ball_prox_weight"])
+    scale = min(1.0, bconf / 0.45)
+    w = ball_w * scale
+    far_w = float(params.get("ball_far_penalty", 0.0)) * scale
+    nearest_d = float("inf")
+    for tid, xyxy in players:
+        d = point_to_box_dist(bpx[0], bpx[1], xyxy)
+        nearest_d = min(nearest_d, d)
+        if d <= max_r and max_r > 0.0:
+            scores[tid] += w * (1.0 - d / max_r)
+        elif far_w > 0.0 and max_r > 0.0:
+            scores[tid] -= far_w * min(1.0, (d - max_r) / max_r)
+    if nearest_d > max_r * 1.35:
+        scores[None] += float(params["poss_flight_bonus"])
+
+
 def _possession_emissions(
     boxes: list[list[Any]],
     tracks: list[tuple[int, list[float], str]],
@@ -384,36 +503,9 @@ def _possession_emissions(
     players = [(tid, xyxy) for tid, xyxy, cls in tracks if not is_referee_track(tid, cls, teams)]
     for tid, _ in players:
         scores[tid] = 0.0
-
-    pip_min = float(params["pip_min_conf"])
-    pip_w = float(params["pip_weight"])
-    for b in boxes:
-        if b[5] != "player-in-possession" or float(b[4]) < pip_min:
-            continue
-        conf = float(b[4])
-        matched = match_box_to_track(b[:4], tracks, teams)
-        if matched is not None and matched in scores:
-            scores[matched] += pip_w * conf
-        for tid, xyxy in players:
-            ov = bbox_iou(b[:4], xyxy)
-            if ov >= 0.4 and tid != matched:
-                scores[tid] += 0.4 * pip_w * conf * ov
-
+    _apply_pip_emissions(scores, boxes, players, float(params["pip_min_conf"]), float(params["pip_weight"]))
     if bpx is not None:
-        max_r = float(params["ball_hold_radius_px"])
-        ball_w = float(params["ball_prox_weight"])
-        w = ball_w * min(1.0, bconf / 0.45)
-        far_w = float(params.get("ball_far_penalty", 0.0)) * min(1.0, bconf / 0.45)
-        nearest_d = float("inf")
-        for tid, xyxy in players:
-            d = point_to_box_dist(bpx[0], bpx[1], xyxy)
-            nearest_d = min(nearest_d, d)
-            if d <= max_r:
-                scores[tid] += w * (1.0 - d / max_r)
-            elif far_w > 0.0:
-                scores[tid] -= far_w * min(1.0, (d - max_r) / max_r)
-        if nearest_d > max_r * 1.35:
-            scores[None] += float(params["poss_flight_bonus"])
+        _apply_ball_proximity(scores, players, bpx, bconf, params)
     return scores
 
 
@@ -427,11 +519,7 @@ def _track_possession(
     params: dict[str, Any],
     none_bonus: dict[int, float] | None = None,
 ) -> dict[int, int | None]:
-    """Decode the MAP ball-holder sequence via Viterbi over ``{None} U active_players``.
-
-    ``none_bonus`` adds a per-frame score to the unheld state (see :func:`_loose_ball_bonus`).
-
-    """
+    """Decode the MAP ball-holder sequence via Viterbi over ``{None} U active_players`` in ``O(T * P)`` time."""
     if not frames:
         return {}
     loose = none_bonus or {}
@@ -454,19 +542,29 @@ def _track_possession(
             continue
         dp_cur: dict[int | None, float] = {}
         bp_cur: dict[int | None, int | None] = {}
+        (b1_v, b1_s), (b2_v, b2_s) = _best_two_players(dp_prev)
+        prev_none = dp_prev.get(None, -math.inf)
         for s_cur, e_val in em.items():
-            best_v, best_p = -1e18, None
-            for s_prev, p_val in dp_prev.items():
-                if s_cur == s_prev:
-                    tr = stay_none if s_cur is None else stay_same
-                elif s_prev is None or s_cur is None:
-                    tr = -drop_pen
+            if s_cur is None:
+                v_none = prev_none + stay_none
+                v_drop = b1_v - drop_pen if b1_s is not None else -math.inf
+                if v_drop > v_none:
+                    dp_cur[None] = v_drop + e_val
+                    bp_cur[None] = b1_s
                 else:
-                    tr = -switch_pen
-                v = p_val + tr + e_val
-                if v > best_v:
-                    best_v, best_p = v, s_prev
-            dp_cur[s_cur] = best_v
+                    dp_cur[None] = v_none + e_val
+                    bp_cur[None] = None
+                continue
+            cand_vals: list[tuple[float, int | None]] = []
+            if prev_none > -math.inf:
+                cand_vals.append((prev_none - drop_pen, None))
+            if s_cur in dp_prev:
+                cand_vals.append((dp_prev[s_cur] + stay_same, s_cur))
+            alt_v, alt_s = (b2_v, b2_s) if b1_s == s_cur else (b1_v, b1_s)
+            if alt_s is not None:
+                cand_vals.append((alt_v - switch_pen, alt_s))
+            best_tr, best_p = max(cand_vals, key=lambda item: item[0])
+            dp_cur[s_cur] = best_tr + e_val
             bp_cur[s_cur] = best_p
         dp_prev = dp_cur
         back.append(bp_cur)
@@ -737,11 +835,18 @@ def _scene_motion_m(
 
     """
     moves = []
+    f_lo, f_hi = frame - window, frame - window + tol
+    l_lo, l_hi = frame - tol, frame
     for track in pos_by_tid.values():
-        first = [f for f in track if frame - window <= f <= frame - window + tol]
-        last = [f for f in track if frame - tol <= f <= frame]
-        if first and last:
-            (x0, y0), (x1, y1) = track[min(first)], track[max(last)]
+        first_f = last_f = -1
+        for f in track:
+            if f_lo <= f <= f_hi and (first_f < 0 or f < first_f):
+                first_f = f
+            if l_lo <= f <= l_hi and f > last_f:
+                last_f = f
+        if first_f >= 0 and last_f >= 0:
+            x0, y0 = track[first_f]
+            x1, y1 = track[last_f]
             moves.append(math.hypot(x1 - x0, y1 - y0))
     return statistics.median(moves) if len(moves) >= max(1, min_tracks) else None
 
@@ -791,6 +896,9 @@ def _detect_shots(
     det_frames: dict[str, list[list[Any]]],
     pos_by_tid: dict[int, dict[int, tuple[float, float]]],
     params: dict[str, Any],
+    *,
+    rel: list[tuple[float, float, float] | None] | None = None,
+    clusters: list[list[int]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, tuple[float, float]]]:
     """Detect shot attempts, outcomes, shooters, and 2/3-point values from rim-arrival trajectories.
 
@@ -801,8 +909,10 @@ def _detect_shots(
 
     """
     eff_fps = effective_fps(seq)
-    rel = _rim_relative_ball(state.frames, state.ball_px, state.rims)
-    clusters = _shot_rim_clusters(rel, params, eff_fps)
+    if rel is None:
+        rel = _rim_relative_ball(state.frames, state.ball_px, state.rims)
+    if clusters is None:
+        clusters = _shot_rim_clusters(rel, params, eff_fps)
     fallback_pre = max(1, round(0.3 * eff_fps))
     shots: list[dict[str, Any]] = []
     anchors: dict[int, tuple[float, float]] = {}
@@ -948,10 +1058,11 @@ class FusedBall(BaseBackend):
             seq.frames, cands, det_frames, tracks_by_f, teams, self.p, eff_fps=eff_fps, rims=rims
         )
         rel = _rim_relative_ball(seq.frames, ball_px, rims)
-        loose = _loose_ball_bonus(seq.frames, _shot_rim_clusters(rel, self.p, eff_fps), rel, self.p, eff_fps)
+        clusters = _shot_rim_clusters(rel, self.p, eff_fps)
+        loose = _loose_ball_bonus(seq.frames, clusters, rel, self.p, eff_fps)
         holders = _track_possession(seq.frames, det_frames, tracks_by_f, teams, ball_px, ball_conf, self.p, loose)
         state = BallTrackState(seq.frames, ball_px, ball_conf, holders, teams, rims)
-        shots, anchors = _detect_shots(seq, state, det_frames, pos_by_tid, self.p)
+        shots, anchors = _detect_shots(seq, state, det_frames, pos_by_tid, self.p, rel=rel, clusters=clusters)
         pos_2d = interpolate_ball_2d(
             seq.frames,
             holders,

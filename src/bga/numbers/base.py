@@ -260,8 +260,8 @@ class TrackNumbers(BaseBackend):
         crops: list[np.ndarray] = []
         img = None
         for d in nums:
-            best = max(rows, key=lambda r: ios(d[:4], r[1:5]), default=None)
-            if best is None or ios(d[:4], best[1:5]) < self.p["min_ios"]:
+            best_ov, best = max(((ios(d[:4], r[1:5]), r) for r in rows), key=lambda pair: pair[0], default=(0.0, None))
+            if best is None or best_ov < self.p["min_ios"]:
                 continue
             tid = best[0]
             if (self.p["stop_on_confirm"] and tid in done) or reads.get(tid, 0) >= self.p["max_reads_per_track"]:

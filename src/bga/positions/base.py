@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+from scipy.signal import savgol_filter
 
 from bga.stage import Backend as PositionsBackend  # noqa: F401  # re-exported: the positions layer's backend protocol
 from bga.stage import Sequence
@@ -84,6 +85,87 @@ def project(homography: list[list[float]] | np.ndarray, pts: np.ndarray, *, min_
     return out
 
 
+def _mad(x: np.ndarray) -> float:
+    med = np.median(x)
+    return float(1.4826 * np.median(np.abs(x - med)))
+
+
+def _runs(bool_arr: np.ndarray) -> list[tuple[int, int]]:
+    idx = np.flatnonzero(bool_arr)
+    if idx.size == 0:
+        return []
+    splits = np.where(np.diff(idx) > 1)[0] + 1
+    return [(int(g[0]), int(g[-1])) for g in np.split(idx, splits)]
+
+
+def _linear_interp_1d(y: np.ndarray) -> np.ndarray:
+    out = y.copy()
+    isnan = np.isnan(out)
+    if isnan.all():
+        return out
+    first = np.flatnonzero(~isnan)
+    if first.size:
+        out[: first[0]] = out[first[0]]
+        out[first[-1] + 1 :] = out[first[-1]]
+    isnan = np.isnan(out)
+    if isnan.any():
+        x = np.arange(out.shape[0])
+        out[isnan] = np.interp(x[isnan], x[~isnan], out[~isnan])
+    return out
+
+
+def _savgol_safe(y: np.ndarray, window: int, poly: int) -> np.ndarray:
+    y = y.astype(float)
+    n = y.shape[0]
+    win = min(window, n if n % 2 == 1 else n - 1)
+    if win < poly + 2:
+        k = min(5, n)
+        if k < 2:
+            return y
+        pad = k // 2
+        ypad = np.pad(y, (pad, pad), mode="edge")
+        return np.convolve(ypad, np.ones(k) / k, mode="valid")
+    return savgol_filter(y, window_length=win, polyorder=poly, mode="interp")
+
+
+def _clean_path_1track(
+    path: np.ndarray,
+    *,
+    jump_sigma: float = 5.0,
+    min_jump_dist: float = 0.7,
+    max_jump_run: int = 6,
+    pad_around_runs: int = 1,
+    smooth_window: int = 9,
+    smooth_poly: int = 2,
+) -> np.ndarray:
+    """Outlier removal + linear gap interpolation + Savitzky-Golay smoothing for one ``(T, 2)`` path."""
+    t_len = path.shape[0]
+    traj = path.astype(float).copy()
+    diffs = np.diff(traj, axis=0)
+    speed = np.linalg.norm(diffs, axis=1)
+    if speed.size == 0 or not np.any(np.isfinite(speed)):
+        return traj
+    finite = speed[np.isfinite(speed)]
+    med = float(np.median(finite))
+    scale = max(_mad(finite), 1e-6)
+    jump_mask = (speed > (med + jump_sigma * scale)) & (speed > min_jump_dist)
+    remove = np.zeros(t_len, dtype=bool)
+    for s, e in _runs(jump_mask):
+        if e - s + 1 <= max_jump_run:
+            remove[max(0, s - pad_around_runs) : min(t_len, e + 2 + pad_around_runs)] = True
+    if not remove.any():
+        for d in range(2):
+            traj[:, d] = _savgol_safe(traj[:, d], smooth_window, smooth_poly)
+        return traj
+    if remove.all():
+        raise ValueError("all frames flagged as jumps")
+    traj[remove, :] = np.nan
+    for d in range(2):
+        traj[:, d] = _linear_interp_1d(traj[:, d])
+        traj[:, d] = _savgol_safe(traj[:, d], smooth_window, smooth_poly)
+    return traj
+
+
 def clean_track_paths(
     seq: Sequence,
     xy: np.ndarray,
@@ -93,15 +175,15 @@ def clean_track_paths(
     smooth_window: int,
     min_jump_m: float,
 ) -> tuple[dict[str, list[list[float]]], int]:
-    """Interpolate gaps inside each track's valid span and optionally smooth with ``sports.common.path.clean_paths``.
+    """Interpolate gaps inside each track's valid span and optionally apply jump removal and smoothing.
 
     Args:
         seq: Sequence whose ``frames`` align with axis 0 of ``xy``.
         xy: ``(T, K, 2)`` array of raw court coordinates in metres, ``NaN`` where absent or unmapped.
         ids: Length-``K`` sorted list of track ids matching axis 1 of ``xy``.
-        clean: Whether to apply ``clean_paths`` smoothing.
-        smooth_window: Savitzky-Golay / rolling window length for ``clean_paths``.
-        min_jump_m: Minimum jump distance in metres flagged by ``clean_paths``.
+        clean: Whether to apply jump removal and Savitzky-Golay smoothing.
+        smooth_window: Savitzky-Golay / rolling window length.
+        min_jump_m: Minimum jump distance in metres flagged for removal.
 
     Returns:
         Tuple ``(tracks, paths_left_uncleaned)`` where ``tracks`` maps ``str(tid)`` to ``[[frame, x_m, y_m], ...]``.
@@ -116,11 +198,6 @@ def clean_track_paths(
     """
     if not ids:
         return {}, 0
-    clean_paths = None
-    if clean:
-        from sports.common.path import clean_paths as _clean_paths
-
-        clean_paths = _clean_paths
     tracks_out: dict[str, list[list[float]]] = {}
     uncleaned = 0
     for j, tid in enumerate(ids):
@@ -129,14 +206,9 @@ def clean_track_paths(
             continue
         span = np.arange(seen[0], seen[-1] + 1)
         path = np.column_stack([np.interp(span, seen, xy[seen, j, c]) for c in (0, 1)])
-        if clean_paths is not None and len(path) >= smooth_window:
+        if clean and len(path) >= smooth_window:
             try:
-                cleaned, _ = clean_paths(
-                    path[:, None, :],
-                    min_jump_dist=min_jump_m,
-                    smooth_window=smooth_window,
-                )
-                path = cleaned[:, 0, :]
+                path = _clean_path_1track(path, min_jump_dist=min_jump_m, smooth_window=smooth_window)
             except (ValueError, IndexError):
                 uncleaned += 1
         tracks_out[str(tid)] = [
